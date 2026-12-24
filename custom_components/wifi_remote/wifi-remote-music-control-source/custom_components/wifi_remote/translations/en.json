@@ -1,0 +1,49 @@
+{
+  "title": "Wifi Remote",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a remote",
+        "description": "Select a remote or enter its ID when none are found.",
+        "data": {
+          "device_id": "Remote ID"
+        },
+        "data_description": {
+          "device_id": "wifiremote_…"
+        }
+      }
+    },
+    "error": {
+      "invalid_id": "Invalid remote ID"
+    },
+    "abort": {
+      "already_configured": "This remote is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Remote devices",
+        "description": "Keep the remote awake while saving. Select up to eight lights or switches in total. F1–F4 are included automatically. Also select the media player you want to control from the music page.",
+        "data": {
+          "devices": "Devices",
+          "f1": "F1",
+          "f2": "F2",
+          "f3": "F3",
+          "f4": "F4",
+          "power_sensor": "Power sensor (W)",
+          "energy_sensor": "Daily energy (kWh)",
+          "temp_sensor": "Indoor temperature",
+          "humidity_sensor": "Humidity",
+          "outside_sensor": "Outdoor temperature",
+          "media_player": "Media player"
+        }
+      }
+    },
+    "error": {
+      "too_many": "Select up to eight devices.",
+      "unknown_entity": "An entity is no longer available.",
+      "device_unavailable": "No confirmation from the remote. Keep it awake and use firmware 0.4.4 or newer."
+    }
+  }
+}
