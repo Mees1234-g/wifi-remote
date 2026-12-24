@@ -14,6 +14,7 @@ uint8_t  uiTimerMode    = 0;
 uint16_t uiTimerMinutes = 30;
 uint8_t  uiTimerHour    = 23;
 uint8_t  uiTimerMin     = 0;
+static uint8_t mediaMenuSel = 1;
 
 static const char *pageLabel[] = {
   "Home", "Apparaten", "Timer",
@@ -292,12 +293,31 @@ static void drawMedia() {
 
 static void drawMediaControl() {
   drawStatusBar("Muziekbediening");
-  oled->setFont(u8g2_font_5x8_tf);
-  oled->drawUTF8(0, 27, "OK: start / pauze");
-  oled->drawUTF8(0, 37, "Omhoog / omlaag: volume");
-  oled->drawUTF8(0, 47, "Links / rechts: nummer");
+  static const char *labels[] = {
+    "Terug", "Start / pauze", "Volume harder", "Volume zachter",
+    "Vorig nummer", "Volgend nummer", "Stop"
+  };
+  oled->setFont(u8g2_font_6x12_tf);
+  if (mediaMenuSel == 0) {
+    oled->drawBox(0, 15, 128, 12);
+    oled->setDrawColor(0);
+  }
+  oled->drawUTF8(2, 25, "< Terug");
+  oled->setDrawColor(1);
+
+  uint8_t firstAction = mediaMenuSel >= 4 ? mediaMenuSel - 2 : 1;
+  for (uint8_t row = 0; row < 3 && firstAction + row < 7; row++) {
+    uint8_t item = firstAction + row;
+    int y = 37 + row * 10;
+    if (item == mediaMenuSel) {
+      oled->drawBox(0, y - 9, 128, 10);
+      oled->setDrawColor(0);
+    }
+    oled->drawUTF8(2, y, labels[item]);
+    oled->setDrawColor(1);
+  }
   oled->setFont(u8g2_font_4x6_tf);
-  oled->drawUTF8(0, 59, "Lang OK: stop | lang links: terug");
+  oled->drawUTF8(0, 63, "Omhoog/omlaag kiezen  OK uitvoeren");
 }
 
 static void drawNotify() {
@@ -536,19 +556,24 @@ void uiHandleKey(uint8_t key, Press type) {
     case PAGE_MEDIA:
       if (key == KEY_LEFT) currentPage = PAGE_CLIMATE;
       else if (key == KEY_RIGHT) currentPage = PAGE_NOTIFY;
-      else if (key == KEY_OK && type == Press::Short) currentPage = PAGE_MEDIA_CONTROL;
+      else if (key == KEY_OK && type == Press::Short) {
+        mediaMenuSel = 1;
+        currentPage = PAGE_MEDIA_CONTROL;
+      }
       break;
     case PAGE_MEDIA_CONTROL:
       if (key == KEY_LEFT && type == Press::Long) currentPage = PAGE_MEDIA;
-      else if (type == Press::Short && haConnected()) {
-        if (key == KEY_OK) {
-          haPublishCmd("media_play_pause", "media_player");
-        } else if (key == KEY_UP) haPublishCmd("volume_up", "media_player");
-        else if (key == KEY_DOWN) haPublishCmd("volume_down", "media_player");
-        else if (key == KEY_LEFT) haPublishCmd("media_previous_track", "media_player");
-        else if (key == KEY_RIGHT) haPublishCmd("media_next_track", "media_player");
-      } else if (key == KEY_OK && type == Press::Long && haConnected()) {
-        haPublishCmd("media_stop", "media_player");
+      else if (type == Press::Short && key == KEY_UP && mediaMenuSel > 0) mediaMenuSel--;
+      else if (type == Press::Short && key == KEY_DOWN && mediaMenuSel < 6) mediaMenuSel++;
+      else if (type == Press::Short && key == KEY_OK) {
+        if (mediaMenuSel == 0) currentPage = PAGE_MEDIA;
+        else if (haConnected()) {
+          static const char *actions[] = {
+            "", "media_play_pause", "volume_up", "volume_down",
+            "media_previous_track", "media_next_track", "media_stop"
+          };
+          haPublishCmd(actions[mediaMenuSel], "media_player");
+        }
       }
       break;
     case PAGE_NOTIFY:

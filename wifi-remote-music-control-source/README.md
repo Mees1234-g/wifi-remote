@@ -5,10 +5,10 @@ Bedien de XIAO ESP32-S3-afstandsbediening vanuit Home Assistant. Kies lampen en 
 ## Benodigdheden
 
 - Home Assistant met een werkende MQTT-integratie.
-- De afstandsbediening met firmware 0.4.6 of nieuwer, verbonden met dezelfde MQTT-broker.
+- De afstandsbediening met firmware 0.4.7 of nieuwer, verbonden met dezelfde MQTT-broker.
 - HACS voor installatie via een aangepast repository.
 
-HACS installeert de Home Assistant-integratie. De firmware op de afstandsbediening wordt afzonderlijk bijgewerkt. Druk op **OK** op de muziekpagina om naar de bedieningspagina te gaan. Daar regelt omhoog/omlaag het volume, links/rechts kiest het vorige/volgende nummer, kort OK speelt af of pauzeert en lang OK stopt. Lang links brengt je terug. Hiervoor is firmware 0.4.6 of nieuwer nodig. De firmwarebron staat in `firmware/src`. Het gebouwde bestand `firmware/firmware-v0.4.6.bin` kun je via de webpagina van de afstandsbediening uploaden.
+HACS installeert de Home Assistant-integratie. De firmware op de afstandsbediening wordt afzonderlijk bijgewerkt. Druk op **OK** op de muziekpagina om naar het bedieningsmenu te gaan. Kies met omhoog/omlaag een regel en druk op **OK** om die uit te voeren. **Terug** staat altijd bovenaan. Lang links brengt je ook terug. Hiervoor is firmware 0.4.7 of nieuwer nodig. De firmwarebron staat in `firmware/src`. Het gebouwde bestand `firmware/firmware-v0.4.7.bin` kun je via de webpagina van de afstandsbediening uploaden.
 
 ## Installeren via HACS
 
