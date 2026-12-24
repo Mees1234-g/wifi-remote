@@ -1,0 +1,49 @@
+{
+  "title": "Wifi Remote",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Afstandsbediening toevoegen",
+        "description": "Kies een gevonden afstandsbediening. Als er geen is gevonden kun je de ID invullen.",
+        "data": {
+          "device_id": "Apparaat-ID"
+        },
+        "data_description": {
+          "device_id": "wifiremote_…"
+        }
+      }
+    },
+    "error": {
+      "invalid_id": "Ongeldige apparaat-ID"
+    },
+    "abort": {
+      "already_configured": "Deze afstandsbediening is al toegevoegd."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Apparaten instellen",
+        "description": "Houd de afstandsbediening wakker tijdens het opslaan. Kies maximaal acht lampen of schakelaars in totaal. F1–F4 worden automatisch toegevoegd. Kies ook de mediaplayer die je met de muziekpagina wilt bedienen.",
+        "data": {
+          "devices": "Apparaten",
+          "f1": "F1",
+          "f2": "F2",
+          "f3": "F3",
+          "f4": "F4",
+          "power_sensor": "Vermogen (W)",
+          "energy_sensor": "Dagverbruik (kWh)",
+          "temp_sensor": "Binnentemperatuur",
+          "humidity_sensor": "Luchtvochtigheid",
+          "outside_sensor": "Buitentemperatuur",
+          "media_player": "Mediaplayer"
+        }
+      }
+    },
+    "error": {
+      "too_many": "Kies maximaal acht apparaten.",
+      "unknown_entity": "Een apparaat is niet meer beschikbaar.",
+      "device_unavailable": "Geen bevestiging ontvangen. Houd de afstandsbediening wakker en gebruik firmware 0.4.4 of nieuwer."
+    }
+  }
+}
