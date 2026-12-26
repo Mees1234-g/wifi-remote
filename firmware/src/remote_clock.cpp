@@ -1,43 +1,26 @@
 #include "remote_clock.h"
-#include "remote_sleep.h"
 #include <time.h>
-#include <esp_sntp.h>
 
-static bool synced = false;
-static uint32_t lastCheck = 0;
+static const char *TZ_NL = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 
-void clockBegin() {
-  // Nederlandse tijdzone: CET-1CEST,M3.5.0/2,M10.5.0/3
-  configTzTime("CET-1CEST,M3.5.0/2,M10.5.0/3", "pool.ntp.org", "time.google.com");
+void clockEarly() {
+  setenv("TZ", TZ_NL, 1);
+  tzset();
 }
 
-void clockLoop() {
-  uint32_t now = millis();
-  if (now - lastCheck < 1000) return;
-  lastCheck = now;
+void clockBegin() { configTzTime(TZ_NL, "pool.ntp.org", "time.google.com"); }
 
-  struct tm t;
-  if (getLocalTime(&t, 0)) {
-    synced = true;
-    char buf[6];
-    snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
-    sleepSaveClock(buf);
-  }
+uint32_t clockEpoch() {
+  time_t t = time(nullptr);
+  return t > 1700000000 ? (uint32_t)t : 0;
 }
 
-String clockTime() {
-  if (!synced) {
-    // Als we uit deep sleep komen, staat de laatst bekende tijd in de cache
-    if (sleepHasCache() && rtcCache.clockStr[0]) {
-      return String(rtcCache.clockStr);
-    }
-    return "--:--";
-  }
-  struct tm t;
-  if (!getLocalTime(&t, 0)) return "--:--";
-  char buf[6];
-  snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
-  return String(buf);
-}
+bool clockValid() { return clockEpoch() != 0; }
 
-bool clockValid() { return synced; }
+int clockMinutes() {
+  time_t t = clockEpoch();
+  if (!t) return -1;
+  struct tm tm;
+  localtime_r(&t, &tm);
+  return tm.tm_hour * 60 + tm.tm_min;
+}

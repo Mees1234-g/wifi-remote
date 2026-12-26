@@ -12,11 +12,7 @@ String haBaseTopic();   // bv. "wifiremote/wifiremote_a1b2c3"
 
 void haPublishKey(uint8_t key, Press type);
 void haPublishState();  // accu, wifi-sterkte, IP
+void haPublishConfig(); // lijst van ingestelde lampen
+bool haPublish(const char *sub, const char *payload);   // naar wifiremote/<id><sub>
+void haClearNotify();   // melding gelezen: ook bij de broker weghalen
 void haDisconnect();    // netjes afmelden voor deep sleep (geen LWT "offline")
-
-// Fase 2/3: commando's naar HA
-void haPublishCmd(const char *action, const char *entityId);
-void haPublishBrightness(const char *entityId, uint8_t percent);
-void haPublishTimerIn(const char *entityId, uint16_t minutes);
-void haPublishTimerAt(const char *entityId, const char *time);  // "HH:MM"
-void haPublishConfig();  // stuur lijst van geconfigureerde entiteiten

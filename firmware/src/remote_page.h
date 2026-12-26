@@ -81,7 +81,7 @@ button.danger{background:transparent;color:var(--bad);border:1px solid var(--lin
 </form>
 
 <section><h2>Apparaten</h2>
-<p class="hint" style="margin:0 0 8px">Tot 8 apparaten die je met de afstandsbediening wilt bedienen. Gebruik de entity_id uit Home Assistant (bv. <code>light.woonkamer</code>).</p>
+<p class="hint" style="margin:0 0 8px">Tot 8 lampen of schakelaars. Makkelijker: kies ze in Home Assistant bij Wifi Remote. Gebruik de entity_id uit Home Assistant (bv. <code>light.woonkamer</code>).</p>
 <div id="devlist"></div>
 <div class="actions" style="margin-top:8px">
 <button type="button" class="sec" id="devadd">+ Apparaat</button>
@@ -94,7 +94,7 @@ button.danger{background:transparent;color:var(--bad);border:1px solid var(--lin
 
 <section style="margin-top:14px"><h2>Onderhoud</h2>
 <form method="POST" action="/update" enctype="multipart/form-data" id="upf">
-<label for="fwfile">Nieuwe firmware (firmware.bin uit .pio\build\xiao_esp32s3)</label>
+<label for="fwfile">Nieuwe firmware (.bin). Vraagt hij om inloggen: gebruiker admin, wachtwoord is de webcode op het scherm.</label>
 <input type="file" id="fwfile" name="firmware" accept=".bin">
 <div class="actions">
 <button type="submit" class="sec" id="upbtn">Firmware bijwerken</button>
@@ -103,13 +103,15 @@ button.danger{background:transparent;color:var(--bad);border:1px solid var(--lin
 </section>
 </main>
 <script>
+let act=Date.now();['pointerdown','keydown','input'].forEach(e=>addEventListener(e,()=>act=Date.now()));
+const XR={'X-Remote':'1'};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const dot=(on,t)=>'<span class="dot '+(on?'on':'off')+'"></span>'+t;
 function msg(t){const m=$('msg');m.textContent=t;m.style.display='block';window.scrollTo(0,0)}
 async function status(){
  try{
-  const s=await (await fetch('/api/status')).json();
+  const s=await (await fetch('/api/status'+(Date.now()-act<60000?'?active=1':''))).json();
   $('s_wifi').innerHTML=s.wifi.connected?dot(1,esc(s.wifi.ssid)+' ('+s.wifi.rssi+' dBm)'):dot(0,s.wifi.ssid?'verbinden met '+esc(s.wifi.ssid)+'…':'niet ingesteld');
   $('s_ip').textContent=(s.wifi.ip||'–')+(s.ap.active?' · setup-netwerk: '+s.ap.ssid:'');
   $('s_mqtt').innerHTML=dot(s.mqtt.connected,esc(s.mqtt.text));
@@ -145,15 +147,15 @@ $('f').onsubmit=async e=>{
  if(!$('ssid').value.trim()){msg('Vul een netwerknaam in.');return}
  $('save').disabled=true;
  try{
-  const r=await fetch('/api/save',{method:'POST',body:new URLSearchParams(new FormData($('f')))});
-  msg(r.ok?'Opgeslagen. De afstandsbediening herstart en verbindt met "'+$('ssid').value+'". Het nieuwe IP-adres staat daarna op het schermpje.':'Opslaan mislukt.');
+  const r=await fetch('/api/save',{method:'POST',headers:XR,body:new URLSearchParams(new FormData($('f')))});
+  msg(r.ok?'Opgeslagen. De afstandsbediening herstart en verbindt met "'+$('ssid').value+'". Het nieuwe IP-adres vind je op het schermpje bij Instellingen (F3 + F4).':await r.text());
  }catch(e){msg('Opslaan mislukt.')}
  $('save').disabled=false;
 };
 $('upf').onsubmit=e=>{if(!$('fwfile').files.length){e.preventDefault();msg('Kies eerst een firmware.bin.');return}$('upbtn').disabled=true;$('upbtn').textContent='Bezig… (niet afsluiten)'};
 $('reset').onclick=async()=>{
  if(!confirm('Alle instellingen (wifi en Home Assistant) wissen?'))return;
- await fetch('/api/reset',{method:'POST'});msg('Gewist. Hij herstart nu in setup-modus.');
+ await fetch('/api/reset',{method:'POST',headers:XR});msg('Gewist. Hij herstart nu in setup-modus.');
 };
 // Apparaten beheer
 let devs=[], favs=[-1,-1,-1,-1];
@@ -185,10 +187,9 @@ $('devsave').onclick=async()=>{
  const clean=devs.filter(d=>d.id.trim());
  const mapped=favs.map(i=>i<0?-1:clean.indexOf(devs[i]));
  try{
-  const r=await fetch('/api/entities',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({entities:clean,favorites:mapped})});
-  const j=await r.json();
-  if(j.ok)msg(j.count+' apparaat/apparaten opgeslagen.');else msg('Opslaan mislukt.');
-  loadDevs();
+  const r=await fetch('/api/entities',{method:'POST',headers:{'Content-Type':'application/json',...XR},body:JSON.stringify({entities:clean.map(d=>d.id.trim()),names:clean.map(d=>d.name.trim()),favorites:mapped})});
+  if(!r.ok){msg(await r.text());return}
+  msg('Lampen opgeslagen.');loadDevs();
  }catch(e){msg('Opslaan mislukt.')}
 };
 async function loadDevs(){

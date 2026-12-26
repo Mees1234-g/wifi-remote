@@ -1,30 +1,16 @@
 #pragma once
-// Paginasysteem voor het OLED-scherm: navigatie en tekenen.
+// Het scherm: tekenen en bedienen.
+//  Pijl omhoog/omlaag = kiezen, links/rechts = andere pagina (of waarde wijzigen in een lampmenu),
+//  OK = doen, OK vasthouden = meer / terug, F1-F4 = vaste lamp.
 #include <Arduino.h>
-#include "remote_hw.h"
-
-enum Page : uint8_t {
-  PAGE_HOME = 0,
-  PAGE_DEVICES,
-  PAGE_TIMER,
-  PAGE_ENERGY,
-  PAGE_CLIMATE,
-  PAGE_MEDIA,
-  PAGE_NOTIFY,
-  PAGE_DEVICE_MENU,
-  PAGE_COUNT
-};
-
-extern Page     currentPage;
-extern uint8_t  uiDeviceSel;      // geselecteerd apparaat (0..n-1)
-extern uint8_t  uiTimerMode;      // 0 = uit over, 1 = uit om
-extern uint16_t uiTimerMinutes;   // "uit over" waarde
-extern uint8_t  uiTimerHour;      // "uit om" uur
-extern uint8_t  uiTimerMin;       // "uit om" minuut
+#include "remote_keylogic.h"
 
 void uiBegin();
-void uiLoop();
-void uiToggleIp();
 void uiHandleKey(uint8_t key, Press type);
-void uiDraw();                    // teken huidige pagina
-void uiDrawCached();              // teken met RTC-cache (direct na wake)
+void uiToggleSettings();             // F3+F4
+void uiToast(const char *text);      // korte melding onderin, op elke pagina
+void uiHintMore();                   // de eerste keren: "Houd OK vast voor meer"
+void uiDevicesChanged();
+void uiDraw();
+void uiMessage(const char *l1, const char *l2);   // twee regels schermvullend (bv. accu leeg)
+bool uiAnimating();                  // lopende tekst of beweging: vaker tekenen

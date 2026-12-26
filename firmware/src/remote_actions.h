@@ -1,0 +1,18 @@
+#pragma once
+// Opdrachten naar Home Assistant. Elke opdracht krijgt een nummer en wacht op een bevestiging.
+// Is er nog geen verbinding, dan blijft hij maximaal 15 seconden in de wachtrij.
+#include <Arduino.h>
+
+void actSwitch(uint8_t dev, bool announce);          // lamp omzetten
+void actDim(uint8_t dev, int step);                  // helderheid, step in %
+void actTimerIn(uint8_t dev, uint16_t minutes);
+void actTimerAt(uint8_t dev, uint16_t minuteOfDay);
+void actTimerStop(uint8_t dev);
+void actMedia(const char *action);                   // "media_play_pause", "media_next_track", ...
+void actVolume(int step);
+
+void actAck(const char *json);                       // {"id":12,"ok":true} van Home Assistant
+void actLoop();
+bool actBusy();                                      // nog iets onderweg: niet gaan slapen
+bool actPending(uint8_t dev);                        // wordt deze lamp nu omgezet?
+void actReset();                                     // lampenlijst gewijzigd: wachtrij leeg

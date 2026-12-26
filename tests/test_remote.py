@@ -1,0 +1,134 @@
+"""Tests voor de Home Assistant-integratie (pytest-homeassistant-custom-component)."""
+import json
+from datetime import timedelta
+
+import pytest
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry, async_fire_mqtt_message, async_fire_time_changed, async_mock_service,
+)
+
+ID = "wifiremote_a1b2c3"
+BASE = f"wifiremote/{ID}"
+CONFIG = {"entities": ["light.kamer", "switch.tuin"], "names": ["Kamer", "Tuin"], "favorites": [0, -1, -1, -1]}
+
+
+@pytest.fixture(autouse=True)
+def _custom(enable_custom_integrations):
+    yield
+
+
+@pytest.fixture
+async def remote(hass, mqtt_mock):
+    hass.states.async_set("light.kamer", "on", {"brightness": 128, "supported_color_modes": ["brightness"]})
+    hass.states.async_set("switch.tuin", "off")
+    hass.states.async_set("sensor.stroom", "unavailable")
+    hass.states.async_set("media_player.sonos", "playing", {"volume_level": 0.35, "media_title": "Lied"})
+    entry = MockConfigEntry(domain="wifi_remote", data={"device_id": ID}, unique_id=ID, options={
+        "power_sensor": "sensor.stroom", "media_player": "media_player.sonos"})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_mqtt_message(hass, f"{BASE}/config", json.dumps(CONFIG))
+    await hass.async_block_till_done()
+    return hass.data["wifi_remote"][entry.entry_id]
+
+
+def last(mqtt_mock, topic):
+    found = [c.args[1] for c in mqtt_mock.async_publish.call_args_list if c.args[0] == f"{BASE}/{topic}"]
+    return json.loads(found[-1]) if found else None
+
+
+async def cmd(hass, **data):
+    async_fire_mqtt_message(hass, f"{BASE}/cmd", json.dumps({"id": 7, **data}))
+    await hass.async_block_till_done()
+
+
+async def test_states_on_wake(hass, remote, mqtt_mock):
+    kamer, tuin = last(mqtt_mock, "devices")
+    assert kamer == {"entity_id": "light.kamer", "state": "on", "dimmable": True, "brightness": 50}
+    assert tuin == {"entity_id": "switch.tuin", "state": "off"}
+    assert last(mqtt_mock, "info/energy") == {"power": None, "today": None}
+    assert last(mqtt_mock, "info/media")["volume"] == 35
+
+
+async def test_switch_is_confirmed(hass, remote, mqtt_mock):
+    calls = async_mock_service(hass, "homeassistant", "turn_off")
+    await cmd(hass, action="turn_off", entity_id="light.kamer")
+    assert calls[0].data["entity_id"] in ("light.kamer", ["light.kamer"])
+    assert last(mqtt_mock, "ack")["ok"] is True
+
+
+@pytest.mark.parametrize("entity", ["lock.voordeur", "automation.alarm", "light.anders"])
+async def test_other_entities_are_refused(hass, remote, mqtt_mock, entity):
+    calls = async_mock_service(hass, "homeassistant", "toggle")
+    if not entity.startswith("light"):   # ook als iemand hem via MQTT in de lijst zet
+        async_fire_mqtt_message(hass, f"{BASE}/config", json.dumps({**CONFIG, "entities": [entity]}))
+    hass.states.async_set(entity, "on")
+    await cmd(hass, action="toggle", entity_id=entity)
+    assert not calls
+    assert last(mqtt_mock, "ack") == {"id": 7, "ok": False}
+
+
+async def test_unavailable_and_bad_input(hass, remote, mqtt_mock):
+    hass.states.async_set("light.kamer", "unavailable")
+    await cmd(hass, action="toggle", entity_id="light.kamer")
+    assert last(mqtt_mock, "ack")["ok"] is False
+    for bad in ({"action": "timer_off_at", "time": "25:99"}, {"action": "timer_off_in", "minutes": 9999},
+                {"action": "timer_off_in"}, {"action": "onzin"}):
+        await cmd(hass, entity_id="switch.tuin", **bad)
+        assert last(mqtt_mock, "ack")["ok"] is False
+    assert not remote.timers
+
+
+async def test_dim_and_volume(hass, remote, mqtt_mock):
+    light = async_mock_service(hass, "light", "turn_on")
+    volume = async_mock_service(hass, "media_player", "volume_set")
+    await cmd(hass, action="brightness", entity_id="light.kamer", percent=70)
+    await cmd(hass, action="volume_set", entity_id="media_player", percent=40)
+    assert light[0].data["brightness_pct"] == 70
+    assert volume[0].data["volume_level"] == 0.4
+
+
+async def test_two_timers_cancel_and_fire(hass, remote, mqtt_mock):
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    await cmd(hass, action="timer_off_in", entity_id="light.kamer", minutes=30)
+    await cmd(hass, action="timer_off_in", entity_id="switch.tuin", minutes=60)
+    assert all("timer" in d for d in last(mqtt_mock, "devices"))
+    await cmd(hass, action="timer_cancel", entity_id="switch.tuin")
+    assert "timer" not in last(mqtt_mock, "devices")[1]
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=61))
+    await hass.async_block_till_done()
+    assert len(off) == 1
+    assert not remote.timers
+
+
+async def test_timer_survives_reload(hass, remote):
+    await cmd(hass, action="timer_off_in", entity_id="light.kamer", minutes=30)
+    await hass.config_entries.async_reload(remote.entry.entry_id)
+    await hass.async_block_till_done()
+    again = hass.data["wifi_remote"][remote.entry.entry_id]
+    assert again is not remote
+    assert list(again.timers) == ["light.kamer"]
+
+
+async def test_change_elsewhere_is_shown(hass, remote, mqtt_mock):
+    hass.states.async_set("switch.tuin", "on")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=1))
+    await hass.async_block_till_done()
+    assert last(mqtt_mock, "devices")[1]["state"] == "on"
+
+
+async def test_options_keep_own_names(hass, remote, mqtt_mock):
+    hass.states.async_set("light.gang", "off", {"friendly_name": "Ganglamp boven"})
+    flow = await hass.config_entries.options.async_init(remote.entry.entry_id)
+    task = hass.async_create_task(hass.config_entries.options.async_configure(
+        flow["flow_id"], {"devices": ["light.kamer", "light.gang"], "f1": "light.gang"}))
+    for _ in range(20):
+        await __import__("asyncio").sleep(0)
+    sent = last(mqtt_mock, "config/set")
+    assert sent == {"entities": ["light.kamer", "light.gang"], "names": ["Kamer", "Ganglamp boven"],
+                    "favorites": [1, -1, -1, -1]}
+    async_fire_mqtt_message(hass, f"{BASE}/config", json.dumps(sent))
+    assert (await task)["type"] == "create_entry"

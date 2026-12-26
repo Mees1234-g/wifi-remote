@@ -10,6 +10,7 @@ struct Settings {
   String mqttUser;
   String mqttPass;
   String name = "Wifi-afstandsbediening";
+  String code;   // eigen code van dit apparaat: wachtwoord van het instelnetwerk en de webpagina
 };
 
 extern Settings settings;
@@ -17,6 +18,7 @@ extern Settings settings;
 void settingsLoad();
 void settingsSave();
 void settingsClear();
+void settingsEnsureCode();   // maakt de code één keer aan (aanroepen als wifi aan staat)
 bool settingsHasWifi();
 bool settingsHasMqtt();
 

@@ -3,6 +3,7 @@
 
 static uint16_t timeoutSeconds = 30;
 static bool alwaysOn = false;
+static bool bigText = false;
 
 static bool validTimeout(uint16_t value) {
   return value == 15 || value == 30 || value == 60 || value == 120 ||
@@ -15,6 +16,7 @@ void powerLoad() {
   uint16_t value = p.getUShort("seconds", 30);
   timeoutSeconds = validTimeout(value) ? value : 30;
   alwaysOn = p.getBool("awake", false);
+  bigText = p.getBool("big", false);
   p.end();
 }
 
@@ -39,4 +41,16 @@ void powerSetAlwaysOn(bool enabled) {
     p.end();
   }
   alwaysOn = enabled;
+}
+
+bool powerBigText() { return bigText; }
+
+void powerSetBigText(bool enabled) {
+  if (enabled == bigText) return;
+  Preferences p;
+  if (p.begin("power", false)) {
+    p.putBool("big", enabled);
+    p.end();
+  }
+  bigText = enabled;
 }

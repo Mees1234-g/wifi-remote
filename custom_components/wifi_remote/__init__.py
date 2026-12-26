@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
-from ipaddress import IPv4Address, AddressValueError
 from datetime import timedelta
+from ipaddress import AddressValueError, IPv4Address
 from typing import Any
 
 from homeassistant.components import mqtt
@@ -13,15 +14,26 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.event import async_track_point_in_utc_time, async_track_time_interval
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_point_in_utc_time,
+    async_track_state_change_event,
+)
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_DEVICE_ID, DOMAIN
+from .const import ALLOWED_DOMAINS, CONF_DEVICE_ID, DOMAIN, INFO_FIELDS
 
+_LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor", "event"]
+MEDIA_ACTIONS = {
+    "media_play", "media_pause", "media_play_pause", "media_stop",
+    "volume_up", "volume_down", "media_next_track", "media_previous_track",
+}
+# Was Home Assistant uit toen een timer afliep, dan de lamp alsnog uitzetten, maar niet uren later.
+TIMER_GRACE = timedelta(hours=1)
 
 
 class Remote:
@@ -39,15 +51,24 @@ class Remote:
         self.expected: dict | None = None
         self.lock = asyncio.Lock()
         self.store = Store(hass, 1, f"{DOMAIN}.{device_id}.timer")
-        self.timer_cancel = None
-        self.timer: dict | None = None
-        self.interval_cancel = None
+        self.timers: dict[str, Any] = {}          # entity_id -> tijdstip (UTC)
+        self.timer_cancels: dict[str, Any] = {}
+        self.track_cancel = None
+        self.publish_cancel = None
         self.device_info = DeviceInfo(
             identifiers={(DOMAIN, device_id)},
             name=f"Wifi Remote {device_id[-6:]}",
             manufacturer="DIY",
             model="XIAO ESP32-S3",
         )
+
+    @property
+    def entities(self) -> list[str]:
+        """Return assigned lights and switches; anything else is ignored for safety."""
+        found = self.config.get("entities")
+        if not isinstance(found, list):
+            return []
+        return [e for e in found if isinstance(e, str) and e.split(".", 1)[0] in ALLOWED_DOMAINS]
 
     @callback
     def receive(self, message: mqtt.ReceiveMessage) -> None:
@@ -64,14 +85,14 @@ class Remote:
             return
         if topic == f"{self.base}/config":
             self.config = data
-            if self.timer and self.timer_cancel is None:
-                if when := dt_util.parse_datetime(self.timer.get("at", "")):
-                    self.schedule_timer(dt_util.as_utc(when))
             if self.waiter and not self.waiter.done() and data == self.expected:
                 self.waiter.set_result(True)
+            self.track()
+            # De afstandsbediening stuurt dit bij elke keer wakker worden: meteen antwoorden.
             self.hass.async_create_task(self.async_publish_data())
         elif topic == f"{self.base}/cmd":
-            self.hass.async_create_task(self.async_command(data))
+            if not message.retain:
+                self.hass.async_create_task(self.async_handle_command(data))
         elif topic == f"{self.base}/state":
             self.state = data
             try:
@@ -86,6 +107,28 @@ class Remote:
                 if device and device.configuration_url != url:
                     registry.async_update_device(device.id, configuration_url=url)
             async_dispatcher_send(self.hass, f"{DOMAIN}_{self.device_id}_state")
+
+    @callback
+    def track(self) -> None:
+        """Follow every entity shown on the display."""
+        if self.track_cancel:
+            self.track_cancel()
+            self.track_cancel = None
+        wanted = set(self.entities)
+        wanted.update(self.entry.options[key] for key in INFO_FIELDS if self.entry.options.get(key))
+        if wanted:
+            self.track_cancel = async_track_state_change_event(self.hass, wanted, self._changed)
+
+    @callback
+    def _changed(self, _event) -> None:
+        """Combine quick changes into one message."""
+        if self.publish_cancel is None:
+            self.publish_cancel = async_call_later(self.hass, 0.2, self._publish_later)
+
+    @callback
+    def _publish_later(self, _now) -> None:
+        self.publish_cancel = None
+        self.hass.async_create_task(self.async_publish_data())
 
     async def async_apply(self, config: dict) -> bool:
         """Wait for the remote to confirm its saved settings."""
@@ -102,133 +145,209 @@ class Remote:
                 self.waiter = None
                 self.expected = None
 
-    async def async_publish_data(self, _now=None):
+    def device_state(self, entity: str) -> dict[str, Any]:
+        """Describe one light or switch for the display."""
+        state = self.hass.states.get(entity)
+        data: dict[str, Any] = {"entity_id": entity, "state": state.state if state else "unavailable"}
+        if state and entity.startswith("light."):
+            modes = state.attributes.get("supported_color_modes") or []
+            data["dimmable"] = any(str(mode) not in ("onoff", "unknown") for mode in modes)
+            if (level := state.attributes.get("brightness")) is not None:
+                data["brightness"] = max(1, round(level * 100 / 255))
+        if when := self.timers.get(entity):
+            data["timer"] = int(when.timestamp())
+        return data
+
+    def number(self, key: str) -> float | None:
+        """Return a finite sensor value, or None when there is none."""
+        state = self.hass.states.get(self.entry.options.get(key) or "")
+        try:
+            value = float(state.state) if state else math.nan
+        except (ValueError, TypeError):
+            return None
+        return round(value, 2) if math.isfinite(value) else None
+
+    async def async_publish_data(self) -> None:
         """Send device states and optional information to the display."""
-        entities = self.config.get("entities", [])
-        if not isinstance(entities, list):
-            return
-        states = []
-        for entity in entities:
-            if isinstance(entity, str):
-                state = self.hass.states.get(entity)
-                states.append({"entity_id": entity, "state": state.state if state else "unavailable"})
-        await mqtt.async_publish(self.hass, f"{self.base}/devices", json.dumps(states), retain=True)
         opts = self.entry.options
-
-        def number(key):
-            state = self.hass.states.get(opts.get(key, ""))
-            try:
-                value = float(state.state) if state else 0
-                return value if math.isfinite(value) else 0
-            except (ValueError, TypeError):
-                return 0
-
+        messages = {"devices": [self.device_state(entity) for entity in self.entities]}
         if opts.get("power_sensor") or opts.get("energy_sensor"):
-            await mqtt.async_publish(self.hass, f"{self.base}/info/energy", json.dumps({
-                "power": number("power_sensor"), "today": number("energy_sensor")
-            }))
+            messages["info/energy"] = {
+                "power": self.number("power_sensor"), "today": self.number("energy_sensor"),
+            }
         if any(opts.get(k) for k in ("temp_sensor", "humidity_sensor", "outside_sensor")):
-            await mqtt.async_publish(self.hass, f"{self.base}/info/climate", json.dumps({
-                "temp": number("temp_sensor"), "humidity": number("humidity_sensor"),
-                "outside": number("outside_sensor")
-            }))
+            messages["info/climate"] = {
+                "temp": self.number("temp_sensor"), "humidity": self.number("humidity_sensor"),
+                "outside": self.number("outside_sensor"),
+            }
         if player := opts.get("media_player"):
             state = self.hass.states.get(player)
-            await mqtt.async_publish(self.hass, f"{self.base}/info/media", json.dumps({
+            attrs = state.attributes if state else {}
+            volume = attrs.get("volume_level")
+            messages["info/media"] = {
                 "state": state.state if state else "idle",
-                "title": state.attributes.get("media_title", "") if state else "",
-                "artist": state.attributes.get("media_artist", "") if state else "",
-            }))
+                "title": str(attrs.get("media_title") or "")[:60],
+                "artist": str(attrs.get("media_artist") or "")[:45],
+                "volume": round(volume * 100) if isinstance(volume, (int, float)) else None,
+            }
+        try:
+            for topic, data in messages.items():
+                await mqtt.async_publish(
+                    self.hass, f"{self.base}/{topic}", json.dumps(data, ensure_ascii=False), retain=topic == "devices"
+                )
+        except HomeAssistantError as err:
+            _LOGGER.debug("Could not send data to the remote: %s", err)
 
-    async def async_command(self, command):
-        """Execute commands for devices assigned to this remote."""
-        entity = command.get("entity_id")
-        if entity not in self.config.get("entities", []):
-            return
-        action = command.get("action")
-        if action in ("toggle", "turn_on", "turn_off"):
-            await self.hass.services.async_call("homeassistant", action, {"entity_id": entity}, blocking=True)
-        elif action == "brightness" and entity.startswith("light."):
+    async def async_handle_command(self, command: dict) -> None:
+        """Execute a command and tell the remote whether it worked."""
+        try:
+            ok = await self.async_command(command)
+        except (HomeAssistantError, KeyError, ValueError, TypeError) as err:
+            _LOGGER.warning("Command from the remote failed: %s", err)
+            ok = False
+        if (number := command.get("id")) is not None:
+            ack: dict[str, Any] = {"id": number, "ok": ok}
+            entity = command.get("entity_id")
+            if ok and entity in self.entities and (state := self.hass.states.get(entity)):
+                ack["state"] = state.state
             try:
-                percent = max(1, min(100, int(command.get("percent", 80))))
-            except (ValueError, TypeError):
+                await mqtt.async_publish(self.hass, f"{self.base}/ack", json.dumps(ack))
+            except HomeAssistantError:
                 return
-            await self.hass.services.async_call(
-                "light", "turn_on", {"entity_id": entity, "brightness_pct": percent}, blocking=True
-            )
-        elif action in ("timer_off_in", "timer_off_at"):
-            try:
-                if action == "timer_off_in":
-                    minutes = int(command["minutes"])
-                    if not 1 <= minutes <= 480:
-                        return
-                    when = dt_util.utcnow() + timedelta(minutes=minutes)
-                else:
-                    hour, minute = map(int, command["time"].split(":"))
-                    now = dt_util.now()
-                    when = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                    if when <= now:
-                        when += timedelta(days=1)
-                    when = dt_util.as_utc(when)
-            except (KeyError, ValueError, TypeError):
-                return
-            self.timer = {"entity": entity, "at": when.isoformat()}
-            await self.store.async_save(self.timer)
-            self.schedule_timer(when)
         await self.async_publish_data()
 
-    def schedule_timer(self, when):
-        if self.timer_cancel:
-            self.timer_cancel()
-        self.timer_cancel = async_track_point_in_utc_time(
-            self.hass, self._timer_fired, max(when, dt_util.utcnow())
-        )
+    async def async_command(self, command: dict) -> bool:
+        """Execute commands for devices assigned to this remote."""
+        entity = command.get("entity_id")
+        action = command.get("action")
+        call = self.hass.services.async_call
+
+        if entity == "media_player":
+            player = self.entry.options.get("media_player")
+            state = self.hass.states.get(player) if player else None
+            if not state or state.state == "unavailable":
+                return False
+            if action == "volume_set":
+                level = max(0, min(100, int(command["percent"]))) / 100
+                await call("media_player", "volume_set", {"entity_id": player, "volume_level": level}, blocking=True)
+            elif action in MEDIA_ACTIONS:
+                await call("media_player", action, {"entity_id": player}, blocking=True)
+            else:
+                return False
+            return True
+
+        if entity not in self.entities:
+            return False
+        if action == "timer_cancel":
+            await self.async_clear_timer(entity)
+            return True
+        state = self.hass.states.get(entity)
+        if not state or state.state == "unavailable":
+            return False
+        if action in ("toggle", "turn_on", "turn_off"):
+            await call("homeassistant", action, {"entity_id": entity}, blocking=True)
+            if action == "turn_off":
+                await self.async_clear_timer(entity)
+        elif action == "brightness" and entity.startswith("light."):
+            percent = max(1, min(100, int(command["percent"])))
+            await call("light", "turn_on", {"entity_id": entity, "brightness_pct": percent}, blocking=True)
+        elif action == "timer_off_in":
+            minutes = int(command["minutes"])
+            if not 1 <= minutes <= 480:
+                return False
+            await self.async_set_timer(entity, dt_util.utcnow() + timedelta(minutes=minutes))
+        elif action == "timer_off_at":
+            hour, minute = map(int, command["time"].split(":"))
+            now = dt_util.now()
+            when = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if when <= now:
+                when += timedelta(days=1)
+            await self.async_set_timer(entity, dt_util.as_utc(when))
+        else:
+            return False
+        return True
+
+    async def async_load_timers(self) -> None:
+        """Restore timers after a restart."""
+        stored = await self.store.async_load() or {}
+        if "at" in stored:                              # opslag van versie 0.1.x: één timer
+            stored = {stored.get("entity"): stored["at"]}
+        now = dt_util.utcnow()
+        for entity, at in stored.items():
+            when = dt_util.parse_datetime(at) if isinstance(at, str) else None
+            if entity and when and dt_util.as_utc(when) > now - TIMER_GRACE:
+                self._schedule(entity, dt_util.as_utc(when))
+
+    async def async_set_timer(self, entity: str, when) -> None:
+        self._schedule(entity, when)
+        await self._save_timers()
+
+    async def async_clear_timer(self, entity: str) -> None:
+        if cancel := self.timer_cancels.pop(entity, None):
+            cancel()
+        if self.timers.pop(entity, None):
+            await self._save_timers()
+
+    async def _save_timers(self) -> None:
+        await self.store.async_save({entity: when.isoformat() for entity, when in self.timers.items()})
 
     @callback
-    def _timer_fired(self, _now):
-        self.timer_cancel = None
-        self.hass.async_create_task(self.async_finish_timer())
+    def _schedule(self, entity: str, when) -> None:
+        if cancel := self.timer_cancels.pop(entity, None):
+            cancel()
+        self.timers[entity] = when
 
-    async def async_finish_timer(self):
-        timer, self.timer = self.timer, None
-        await self.store.async_save(None)
-        if timer and timer.get("entity") in self.config.get("entities", []):
-            await self.hass.services.async_call(
-                "homeassistant", "turn_off", {"entity_id": timer["entity"]}, blocking=True
-            )
-            await self.async_publish_data()
+        @callback
+        def fired(_now) -> None:
+            self.timer_cancels.pop(entity, None)
+            self.hass.async_create_task(self.async_timer_done(entity))
+
+        self.timer_cancels[entity] = async_track_point_in_utc_time(
+            self.hass, fired, max(when, dt_util.utcnow())
+        )
+
+    async def async_timer_done(self, entity: str) -> None:
+        self.timers.pop(entity, None)
+        await self._save_timers()
+        if entity.split(".", 1)[0] in ALLOWED_DOMAINS:
+            await self.hass.services.async_call("homeassistant", "turn_off", {"entity_id": entity}, blocking=True)
+        await self.async_publish_data()
+
+    @callback
+    def stop(self) -> None:
+        """Release all listeners."""
+        for cancel in (*self.timer_cancels.values(), *self.unsubs, self.track_cancel, self.publish_cancel):
+            if cancel:
+                cancel()
+        self.timer_cancels.clear()
+        self.unsubs.clear()
+        self.track_cancel = self.publish_cancel = None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one remote."""
     remote = Remote(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = remote
-    remote.timer = await remote.store.async_load()
+    await remote.async_load_timers()
     for suffix in ("config", "state", "action", "cmd"):
         unsub = await mqtt.async_subscribe(hass, f"{remote.base}/{suffix}", remote.receive)
         remote.unsubs.append(unsub)
+    remote.track()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    remote.interval_cancel = async_track_time_interval(
-        hass, remote.async_publish_data, timedelta(seconds=30)
-    )
     entry.async_on_unload(entry.add_update_listener(async_options_updated))
     return True
 
 
-async def async_options_updated(hass: HomeAssistant, entry: ConfigEntry):
+async def async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Refresh display information after options change."""
-    await hass.data[DOMAIN][entry.entry_id].async_publish_data()
+    remote = hass.data[DOMAIN][entry.entry_id]
+    remote.track()
+    await remote.async_publish_data()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload one remote."""
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    remote = hass.data[DOMAIN].pop(entry.entry_id)
-    if remote.timer_cancel:
-        remote.timer_cancel()
-    if remote.interval_cancel:
-        remote.interval_cancel()
-    for unsub in remote.unsubs:
-        unsub()
+    hass.data[DOMAIN].pop(entry.entry_id).stop()
     return True

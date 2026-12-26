@@ -11,29 +11,21 @@
 
 // RTC-geheugen: overleeft deep sleep
 struct RtcCache {
-  uint32_t magic;          // 0xCA01 als de cache geldig is
+  uint32_t magic;          // RTC_MAGIC als de wifi-cache geldig is
   uint8_t  wifiBssid[6];   // BSSID van het laatste access point
   uint8_t  wifiChannel;    // kanaal
-  uint8_t  batPct;         // laatst gemeten accu-%
-  float    batV;           // laatst gemeten spanning
-  int8_t   rssi;           // laatst gemeten signaalsterkte
+  uint32_t mqttIp;         // laatst gevonden adres van de broker (bij .local-namen)
   uint32_t sleepCount;     // hoe vaak we al geslapen hebben
-  char     haStatus[24];   // "verbonden", "verbinden...", etc.
-  bool     haWasConnected; // was HA verbonden voor we gingen slapen?
-  char     clockStr[6];    // "HH:MM\0"
 };
 
 extern RtcCache rtcCache;
 
 void     sleepBegin();             // init bij power-on of wake
 void     sleepSaveWifi();          // wifi channel+BSSID opslaan in RTC
-void     sleepSaveClock(const char *hhmm);
-void     sleepSaveBattery(uint8_t pct, float v);
-void     sleepSaveHa(const char *status, bool connected);
+void     sleepForgetWifi();        // cache wissen: volgende keer alle access points zoeken
 bool     sleepHasCache();          // is de RTC-cache geldig?
-bool     sleepIsWakeFromSleep();   // kwamen we uit deep sleep?
+bool     sleepIsWakeFromSleep();   // gewekt door een knop?
 bool     sleepRetryPending();
 void     sleepEnter();             // ga slapen (keert niet terug)
-bool     sleepUsbConnected();      // is USB aangesloten op een PC?
-uint32_t sleepIdleMs();            // hoe lang geen knop ingedrukt
+uint32_t sleepIdleMs();            // hoe lang geen activiteit
 void     sleepResetIdle();         // idle-timer resetten (na knopdruk of activiteit)

@@ -1,537 +1,651 @@
 #include "remote_ui.h"
+#include "remote_hw.h"
+#include "remote_actions.h"
+#include "remote_clock.h"
 #include "remote_devices.h"
 #include "remote_ha.h"
-#include "remote_wlan.h"
-#include "remote_state.h"
-#include "remote_settings.h"
-#include "remote_sleep.h"
 #include "remote_power.h"
-#include "remote_clock.h"
+#include "remote_settings.h"
+#include "remote_state.h"
+#include "remote_version.h"
+#include "remote_wlan.h"
+#include "qrcodegen.h"
 
-Page     currentPage    = PAGE_HOME;
-uint8_t  uiDeviceSel    = 0;
-uint8_t  uiTimerMode    = 0;
-uint16_t uiTimerMinutes = 30;
-uint8_t  uiTimerHour    = 23;
-uint8_t  uiTimerMin     = 0;
+enum Tab : uint8_t { TAB_LAMPS, TAB_MEDIA, TAB_HOUSE, TAB_NOTIFY, TAB_HELP, TAB_COUNT };
+enum View : uint8_t { VIEW_TABS, VIEW_LAMP, VIEW_SETTINGS };
+enum LampPage : uint8_t { LP_DIM, LP_IN, LP_AT };
 
-static const char *pageLabel[] = {
-  "Home", "Apparaten", "Timer",
-  "Energie", "Klimaat", "Muziek", "Meldingen", "Apparaat"
-};
+RTC_DATA_ATTR static uint8_t selected = 0;    // laatst gekozen lamp, ook na het slapen
+RTC_DATA_ATTR static uint8_t hintsShown = 0;
 
-// ── helpers ──────────────────────────────────────────────
+static View view = VIEW_TABS;
+static Tab tab = TAB_LAMPS;
+static uint8_t lampItem = 0, setItem = 0, helpTop = 0;
+static uint8_t stepIn = 3;
+static uint16_t timeAt = 23 * 60;
+static bool skipMode = false;
+static uint32_t tabAt = 0, toastAt = 0, titleAt = 0;
+static char toast[40] = "";
+static bool marquee = false;
 
-static void drawFit(int x, int y, const char *s, int maxW) {
-  String str(s);
-  while (str.length() > 1 && oled->getUTF8Width(str.c_str()) > maxW)
-    str.remove(str.length() - 1);
-  if (oled->getUTF8Width(s) > maxW) str += "..";
-  oled->drawUTF8(x, y, str.c_str());
+static const uint16_t STEPS[] = {5, 10, 15, 30, 45, 60, 90, 120, 180, 240, 360, 480};
+static const uint16_t SLEEPS[] = {15, 30, 60, 120, 300, 600};
+static const char *const TAB_NAMES[] = {"Lampen", "Muziek", "Huis", "Melding", "Uitleg"};
+static const uint8_t SET_ROWS = 5;
+
+// ── tekenhulp ────────────────────────────────────────────
+#define F_BOLD u8g2_font_helvB08_tf
+#define F_TEXT u8g2_font_helvR08_tf
+#define F_BIG  u8g2_font_helvB18_tr
+#define F_LIST u8g2_font_helvB12_tf
+#define F_LIST2 u8g2_font_helvB10_tf
+
+static u8g2_t *g = nullptr;
+
+static int width(const uint8_t *font, const char *s) {
+  u8g2_SetFont(g, font);
+  return u8g2_GetUTF8Width(g, s);
+}
+static void color(uint8_t c) { u8g2_SetDrawColor(g, c); }
+static void box(int x, int y, int w, int h) { u8g2_DrawBox(g, x, y, w, h); }
+static void dots(int y) { for (int x = 0; x < 128; x += 2) u8g2_DrawPixel(g, x, y); }
+
+static int text(const uint8_t *font, int x, int y, const char *s) {
+  u8g2_SetFont(g, font);
+  return x + u8g2_DrawUTF8(g, x, y, s);
+}
+static int textRight(const uint8_t *font, int x, int y, const char *s) {
+  int left = x - width(font, s);
+  text(font, left, y, s);
+  return left;
+}
+static void textCenter(const uint8_t *font, int y, const char *s) { text(font, (128 - width(font, s)) / 2, y, s); }
+
+// Past de tekst niet, dan inkorten met "..". Knipt nooit midden in een teken.
+static void textFit(const uint8_t *font, int x, int y, const char *s, int maxW) {
+  if (width(font, s) <= maxW) { text(font, x, y, s); return; }
+  char buf[100];
+  strlcpy(buf, s, sizeof(buf) - 2);
+  size_t n = strlen(buf);
+  while (n) {
+    do n--; while (n && ((uint8_t)buf[n] & 0xC0) == 0x80);
+    strcpy(buf + n, "..");
+    if (width(font, buf) <= maxW) break;
+  }
+  text(font, x, y, buf);
 }
 
-static void drawStatusBar(const char *title) {
-  oled->setFont(u8g2_font_7x13B_tf);
-  oled->drawUTF8(0, 11, clockTime().c_str());
-  if (title) {
-    oled->setFont(u8g2_font_5x8_tf);
-    drawFit(38, 10, title, 43);
-    oled->setFont(u8g2_font_7x13B_tf);
-  }
+// 7x7 pictogrammen, één byte per regel
+static const uint8_t IC_LAMP[] = {28, 34, 34, 34, 28, 28, 8};
+static const uint8_t IC_NOTE[] = {12, 10, 10, 8, 56, 120, 48};
+static const uint8_t IC_HOUSE[] = {8, 20, 34, 65, 34, 42, 62};
+static const uint8_t IC_BELL[] = {8, 28, 62, 62, 62, 127, 8};
+static const uint8_t IC_HELP[] = {28, 34, 2, 12, 8, 0, 8};
+static const uint8_t IC_CLOCK[] = {28, 42, 73, 77, 65, 34, 28};
+static const uint8_t IC_SPEAKER[] = {4, 12, 60, 60, 60, 12, 4};
+static const uint8_t IC_CROSS[] = {65, 34, 20, 8, 20, 34, 65};
+static const uint8_t *const TAB_ICONS[] = {IC_LAMP, IC_NOTE, IC_HOUSE, IC_BELL, IC_HELP};
 
-  // batterij %
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%u%%", rt.batPct);
-  int bw = oled->getUTF8Width(buf);
-  oled->drawUTF8(128 - bw, 11, buf);
-
-  // wifi-balkjes
-  int wx = 128 - bw - 16;
-  if (wlanConnected()) {
-    int rssi = wlanRssi();
-    int bars = rssi > -50 ? 3 : rssi > -70 ? 2 : 1;
-    for (int i = 0; i < 3; i++) {
-      int h = 3 + i * 3, x = wx + i * 4;
-      if (i < bars) oled->drawBox(x, 11 - h, 3, h);
-      else          oled->drawFrame(x, 11 - h, 3, h);
-    }
-  }
-  oled->drawHLine(0, 13, 128);
+static void icon(const uint8_t *ic, int x, int y) {
+  for (int j = 0; j < 7; j++)
+    for (int i = 0; i < 7; i++)
+      if (ic[j] >> (6 - i) & 1) u8g2_DrawPixel(g, x + i, y + j);
 }
-
-static void drawNavHint() {
-  oled->setFont(u8g2_font_5x8_tf);
-  oled->drawUTF8(1, 63, "<  >");
-  int cw = oled->getUTF8Width(pageLabel[currentPage]);
-  oled->drawUTF8(64 - cw / 2, 63, pageLabel[currentPage]);
+static void arrowH(int x, int y, bool right) {
+  for (int i = 0; i < 4; i++) u8g2_DrawVLine(g, right ? x + 3 - i : x + i, y + 3 - i, 2 * i + 1);
 }
-
-// ── pagina's ─────────────────────────────────────────────
-
-static uint8_t menuItem = 0;
-static uint8_t brightness = 80;
-static int8_t pendingFavorite = -1;
-static uint32_t pendingAt = 0;
-static String feedback;
-static uint32_t feedbackAt = 0;
-static bool ipVisible = false;
-static uint8_t powerItem = 0;
-static const uint16_t powerTimes[] = {15, 30, 60, 120, 300, 600};
-
-void uiToggleIp() {
-  ipVisible = !ipVisible;
-  powerItem = 0;
+static void arrowV(int x, int y, bool down) {
+  for (int i = 0; i < 4; i++) u8g2_DrawHLine(g, x + 3 - i, down ? y + 3 - i : y + i, 2 * i + 1);
 }
-
-static void drawIp() {
-  drawStatusBar("Instellen");
-  oled->setFont(u8g2_font_6x12_tf);
-  String ip = wlanConnected() ? wlanIp() : (wlanApActive() ? wlanApIp() : "geen verbinding");
-  drawFit(0, 25, ("IP: " + ip).c_str(), 128);
-  char timeout[24];
-  snprintf(timeout, sizeof(timeout), "Slaap: %u sec", powerTimeoutSeconds());
-  const char *rows[] = {timeout, powerAlwaysOn() ? "Aanblijven: AAN" : "Aanblijven: UIT"};
-  for (uint8_t i = 0; i < 2; i++) {
-    int y = 39 + i * 13;
-    if (i == powerItem) {
-      oled->drawBox(0, y - 10, 128, 12);
-      oled->setDrawColor(0);
-    }
-    oled->drawUTF8(2, y, rows[i]);
-    oled->setDrawColor(1);
-  }
-  oled->setFont(u8g2_font_5x8_tf);
-  oled->drawUTF8(0, 63, "^v kies  OK wijzig");
+static void header(const char *left, const char *right) {
+  color(1); u8g2_DrawRBox(g, 0, 0, 128, 12, 1);
+  color(0);
+  int r = textRight(F_TEXT, 124, 10, right);
+  textFit(F_BOLD, 4, 10, left, r - 8);
+  color(1);
 }
-
-static const char *deviceName(uint8_t i) {
-  return devices[i].name[0] ? devices[i].name : devices[i].entityId;
-}
-
-static void drawSetup() {
-  drawStatusBar("Setup");
-  oled->setFont(u8g2_font_6x12_tf);
-  oled->drawUTF8(0, 26, "Verbind met wifi:");
-  drawFit(0, 38, wlanApSsid().c_str(), 128);
-  oled->drawUTF8(0, 51, "Open in browser:");
-  drawFit(0, 63, wlanApIp().c_str(), 128);
-}
-
-static void drawHome() {
-  drawStatusBar(nullptr);
-  oled->setFont(u8g2_font_6x12_tf);
-  if (!deviceCount) {
-    oled->drawUTF8(0, 29, "Geen apparaten.");
-    oled->drawUTF8(0, 43, "Stel in via webpagina.");
-    if (wlanConnected()) drawFit(0, 58, wlanIp().c_str(), 128);
-    return;
-  }
-  if (uiDeviceSel >= deviceCount) uiDeviceSel = 0;
-  uint8_t start = uiDeviceSel >= 4 ? uiDeviceSel - 3 : 0;
-  for (uint8_t row = 0; row < 4 && start + row < deviceCount; row++) {
-    uint8_t i = start + row;
-    int y = 26 + row * 12;
-    bool selected = i == uiDeviceSel;
-    if (selected) {
-      oled->drawBox(0, y - 10, 128, 12);
-      oled->setDrawColor(0);
-    }
-    drawFit(2, y, deviceName(i), 88);
-    const char *state = devices[i].stateKnown ? (devices[i].stateOn ? "AAN" : "UIT") : "?";
-    oled->drawUTF8(126 - oled->getUTF8Width(state), y, state);
-    oled->setDrawColor(1);
-  }
-  if (feedback.length() && millis() - feedbackAt < 2000) {
-    oled->setDrawColor(0);
-    oled->drawBox(0, 53, 128, 11);
-    oled->setDrawColor(1);
-    drawFit(2, 63, feedback.c_str(), 124);
-  }
-}
-
-static void drawDeviceMenu() {
-  if (uiDeviceSel >= deviceCount) return;
-  drawStatusBar(deviceName(uiDeviceSel));
-  oled->setFont(u8g2_font_6x12_tf);
-  const char *labels[] = {"Aan / uit", "Helderheid", "Uit over...", "Uit om..."};
-  for (uint8_t i = 0; i < 4; i++) {
-    int y = 26 + i * 12;
-    if (i == menuItem) {
-      oled->drawBox(0, y - 10, 128, 12);
-      oled->setDrawColor(0);
-    }
-    oled->drawUTF8(2, y, labels[i]);
-    if (i == 1) {
-      char b[8]; snprintf(b, sizeof(b), "%u%%", brightness);
-      oled->drawUTF8(126 - oled->getUTF8Width(b), y, b);
-    }
-    oled->setDrawColor(1);
-  }
-}
-
-static void drawDevices() {
-  drawStatusBar("Apparaten");
-  oled->setFont(u8g2_font_6x12_tf);
-
-  if (deviceCount == 0) {
-    oled->drawUTF8(0, 30, "Geen apparaten.");
-    oled->drawUTF8(0, 42, "Stel in via de");
-    oled->drawUTF8(0, 54, "webinterface.");
-    return;
-  }
-
-  uint8_t start = 0;
-  if (uiDeviceSel >= 4) start = uiDeviceSel - 3;
-
-  for (uint8_t i = 0; i < 4 && (start + i) < deviceCount; i++) {
-    uint8_t idx = start + i;
-    int y = 26 + i * 12;
-    if (idx == uiDeviceSel) oled->drawStr(0, y, ">");
-    const char *nm = devices[idx].name[0] ? devices[idx].name
-                                          : devices[idx].entityId;
-    drawFit(10, y, nm, 104);
-    if (devices[idx].stateKnown) {
-      if (devices[idx].stateOn) oled->drawDisc(122, y - 4, 3);
-      else                      oled->drawCircle(122, y - 4, 3);
-    } else {
-      oled->drawStr(120, y, "?");
-    }
-  }
-  // scrollbar
-  if (deviceCount > 4) {
-    int bh = max(4, 48 / (int)deviceCount);
-    int by = 15 + (48 - bh) * uiDeviceSel / (deviceCount - 1);
-    oled->drawBox(126, by, 2, bh);
-  }
-}
-
-static void drawTimer() {
-  drawStatusBar("Timer");
-  oled->setFont(u8g2_font_6x12_tf);
-
-  if (deviceCount == 0 || uiDeviceSel >= deviceCount) {
-    oled->drawUTF8(0, 30, "Selecteer eerst");
-    oled->drawUTF8(0, 42, "een apparaat.");
-    return;
-  }
-  const char *nm = devices[uiDeviceSel].name[0]
-                     ? devices[uiDeviceSel].name
-                     : devices[uiDeviceSel].entityId;
-  drawFit(0, 26, nm, 128);
-  oled->drawHLine(0, 28, 128);
-
-  char buf[20];
-  if (uiTimerMode == 0) {
-    oled->drawUTF8(10, 42, "< Uit over >");
-    if (uiTimerMinutes >= 60)
-      snprintf(buf, sizeof(buf), "%u:%02u uur",
-               uiTimerMinutes / 60, uiTimerMinutes % 60);
-    else
-      snprintf(buf, sizeof(buf), "%u min", uiTimerMinutes);
+static void toggle(int x, int y, bool on, bool busy, uint8_t fg) {
+  color(fg);
+  if (on && !busy) {
+    u8g2_DrawRBox(g, x, y, 19, 9, 1);
+    color(1 - fg);
+    u8g2_DrawRBox(g, x + 11, y + 2, 6, 5, 1);
+    color(fg);
   } else {
-    oled->drawUTF8(14, 42, "< Uit om >");
-    snprintf(buf, sizeof(buf), "%02u:%02u", uiTimerHour, uiTimerMin);
+    u8g2_DrawRFrame(g, x, y, 19, 9, 1);
+    u8g2_DrawRBox(g, busy ? x + 6 : x + 2, y + 2, busy ? 7 : 6, 5, 1);
   }
-
-  oled->setFont(u8g2_font_7x13B_tf);
-  int tw = oled->getUTF8Width(buf);
-  oled->drawUTF8(64 - tw / 2, 56, buf);
-
-  oled->setFont(u8g2_font_5x8_tf);
-  oled->drawUTF8(0, 63, "^v=waarde  OK=start");
+}
+static void bar(int x, int y, int w, int h, int pct) {
+  u8g2_DrawFrame(g, x, y, w, h);
+  box(x, y, w * pct / 100, h);
 }
 
-static void drawEnergy() {
-  drawStatusBar("Energie");
-  oled->setFont(u8g2_font_6x12_tf);
-  if (!infoEnergy.valid) {
-    oled->drawUTF8(0, 34, "Geen data.");
-    drawNavHint();
-    return;
-  }
-  char buf[32];
-  snprintf(buf, sizeof(buf), "Vermogen: %.0f W", infoEnergy.powerW);
-  oled->drawUTF8(0, 30, buf);
-  snprintf(buf, sizeof(buf), "Vandaag:  %.1f kWh", infoEnergy.todayKwh);
-  oled->drawUTF8(0, 44, buf);
-  drawNavHint();
+static const char *lampName(uint8_t i) { return devices[i].name[0] ? devices[i].name : devices[i].entityId; }
+
+static void number(char *out, size_t n, float v, int decimals, const char *unit) {
+  if (isnan(v)) { strlcpy(out, "--", n); return; }
+  snprintf(out, n, "%.*f%s", decimals, v, unit);
+  if (char *p = strchr(out, '.')) *p = ',';
+}
+static const char *splitMinutes(char *out, size_t n, int m) {
+  if (m < 60) { snprintf(out, n, "%d", m); return "min"; }
+  snprintf(out, n, "%d:%02d", m / 60, m % 60);
+  return "uur";
 }
 
-static void drawClimate() {
-  drawStatusBar("Klimaat");
-  oled->setFont(u8g2_font_6x12_tf);
-  if (!infoClimate.valid) {
-    oled->drawUTF8(0, 34, "Geen data.");
-    drawNavHint();
+// ── welke tabbladen zijn er? ─────────────────────────────
+// Alleen tonen wat er echt is: geen muziekspeler gekozen = geen muziektabblad.
+static bool tabVisible(Tab t) {
+  switch (t) {
+    case TAB_MEDIA:  return infoMedia.valid;
+    case TAB_HOUSE:  return infoEnergy.valid || infoClimate.valid;
+    case TAB_NOTIFY: return infoNotify.valid;
+    default:         return true;
+  }
+}
+static void goTab(int dir) {
+  int t = tab;
+  do t = (t + dir + TAB_COUNT) % TAB_COUNT; while (!tabVisible((Tab)t));
+  tab = (Tab)t;
+  tabAt = titleAt = millis();
+  helpTop = 0;
+}
+
+// ── onderdelen van het scherm ────────────────────────────
+static void drawTop() {
+  uint32_t now = millis();
+  int x = 0;
+  for (int t = 0; t < TAB_COUNT; t++) {
+    if (!tabVisible((Tab)t)) continue;
+    if (t == tab) { u8g2_DrawRBox(g, x, 0, 13, 11, 1); color(0); }
+    icon(TAB_ICONS[t], x + 3, 2);
+    color(1);
+    if (t == TAB_NOTIFY && t != tab) box(x + 11, 1, 2, 2);
+    x += 13;
+  }
+  // accu; bij bijna leeg knippert hij
+  if (rt.batPct >= 15 || now / 500 % 2) {
+    u8g2_DrawRFrame(g, 113, 2, 13, 7, 1);
+    u8g2_DrawVLine(g, 126, 4, 3);
+    box(115, 4, max(1, 9 * rt.batPct / 100), 3);
+  }
+  // net gewisseld: naam van de pagina, anders de klok
+  if (tabAt && now - tabAt < 1500) {
+    textRight(F_BOLD, 111, 9, TAB_NAMES[tab]);
+  } else {
+    char buf[8] = "--:--";
+    int m = clockMinutes();
+    if (m >= 0) snprintf(buf, sizeof(buf), "%02d:%02d", m / 60, m % 60);
+    int left = textRight(F_TEXT, 111, 9, buf);
+    if (!haConnected()) {
+      int sx = left - 12;
+      if (rt.connecting) {
+        int k = now / 200 % 3;
+        for (int i = 0; i < 3; i++) {
+          if (i == k) box(sx - 4 + i * 5, 4, 3, 3);
+          else u8g2_DrawPixel(g, sx - 3 + i * 5, 5);
+        }
+      } else icon(IC_CROSS, sx, 2);
+    }
+  }
+  dots(12);
+}
+
+static void drawLamps() {
+  if (!deviceCount) {
+    textCenter(F_BOLD, 28, "Nog geen lampen");
+    textCenter(F_TEXT, 42, "Kies ze in Home");
+    textCenter(F_TEXT, 53, "Assistant");
     return;
   }
-  char buf[32];
-  snprintf(buf, sizeof(buf), "Binnen: %.1f C", infoClimate.tempIn);
-  oled->drawUTF8(0, 28, buf);
-  snprintf(buf, sizeof(buf), "Vocht:  %.0f%%", infoClimate.humidity);
-  oled->drawUTF8(0, 40, buf);
-  snprintf(buf, sizeof(buf), "Buiten: %.1f C", infoClimate.tempOut);
-  oled->drawUTF8(0, 52, buf);
-  drawNavHint();
+  bool big = powerBigText();
+  int rows = big ? 2 : 3, rowH = big ? 25 : 17;
+  int start = constrain((int)selected - (big ? 0 : 1), 0, max(0, deviceCount - rows));
+  for (int r = 0; r < rows && start + r < deviceCount; r++) {
+    int i = start + r, y = 14 + r * rowH;
+    const DeviceInfo &d = devices[i];
+    uint8_t fg = 1;
+    if (i == selected) { color(1); u8g2_DrawRBox(g, 0, y, 124, rowH - 1, 1); fg = 0; }
+    color(fg);
+    int right = 98, ty = big ? y + 18 : y + 12, sy = big ? y + 8 : y + 4;
+    if (!d.known && statesFresh) {
+      right = textRight(F_TEXT, 120, ty - (big ? 1 : 0), "weg") - 3;   // Home Assistant bereikt deze lamp niet
+    } else {
+      toggle(101, sy, d.on, actPending(i), fg);
+      if (d.timerAt && d.on) { icon(IC_CLOCK, 90, sy + 1); right = 87; }
+      else if (d.on && d.dimmable && d.bright && !big) {
+        char b[8];
+        snprintf(b, sizeof(b), "%u%%", d.bright);
+        right = textRight(F_TEXT, 98, ty, b) - 3;
+      }
+    }
+    const uint8_t *font = F_BOLD;
+    if (big) font = width(F_LIST, lampName(i)) <= right - 5 ? F_LIST : F_LIST2;
+    textFit(font, 5, ty, lampName(i), right - 5);
+    color(1);
+  }
+  if (deviceCount > rows) box(126, 14 + selected * 42 / (deviceCount - 1), 2, 8);
+}
+
+static uint8_t lampPages(const DeviceInfo &d, LampPage *out) {
+  uint8_t n = 0;
+  if (d.dimmable) out[n++] = LP_DIM;
+  out[n++] = LP_IN;
+  out[n++] = LP_AT;
+  return n;
+}
+static void hintLR(const char *t) {
+  arrowH(1, 55, false);
+  arrowH(8, 55, true);
+  text(F_TEXT, 17, 62, t);
+}
+static void bigValue(const char *v, const char *unit) {
+  int x = 117;
+  if (*unit) x = textRight(F_TEXT, x, 34, unit) - 3;
+  textRight(F_BIG, x, 34, v);
+}
+static int minutesLeft(const DeviceInfo &d) {
+  uint32_t now = clockEpoch();
+  return !now || d.timerAt <= now ? 1 : (d.timerAt - now + 59) / 60;
+}
+
+static void drawLamp() {
+  const DeviceInfo &d = devices[selected];
+  LampPage pages[3];
+  uint8_t n = lampPages(d, pages);
+  if (lampItem >= n) lampItem = n - 1;
+  header(lampName(selected), actPending(selected) ? "..." : d.on ? "aan" : "uit");
+  char v[12];
+  if (pages[lampItem] == LP_DIM) {
+    text(F_TEXT, 1, 28, "Helderheid");
+    if (d.bright) snprintf(v, sizeof(v), "%u%%", d.bright);
+    else strcpy(v, "--");
+    bigValue(v, "");
+    u8g2_DrawRFrame(g, 1, 41, 115, 7, 1);
+    box(3, 43, 111 * d.bright / 100, 3);
+    hintLR("dimmen");
+    textRight(F_TEXT, 117, 62, d.on ? "OK uit" : "OK aan");
+  } else if (d.timerAt) {
+    text(F_TEXT, 1, 28, "Gaat uit");
+    text(F_TEXT, 1, 39, "over");
+    const char *u = splitMinutes(v, sizeof(v), minutesLeft(d));
+    bigValue(v, u);
+    textRight(F_TEXT, 117, 62, "OK stop timer");
+  } else {
+    bool in = pages[lampItem] == LP_IN;
+    text(F_TEXT, 1, 28, in ? "Uit over" : "Uit om");
+    const char *u = "";
+    if (in) u = splitMinutes(v, sizeof(v), STEPS[stepIn]);
+    else snprintf(v, sizeof(v), "%02u:%02u", timeAt / 60, timeAt % 60);
+    bigValue(v, u);
+    hintLR("tijd");
+    textRight(F_TEXT, 117, 62, "OK start");
+  }
+  for (int i = 0; i < n; i++) {
+    if (i == lampItem) box(123, 26 + i * 9, 5, 5);
+    else u8g2_DrawFrame(g, 124, 27 + i * 9, 3, 3);
+  }
 }
 
 static void drawMedia() {
-  drawStatusBar("Muziek");
-  oled->setFont(u8g2_font_6x12_tf);
-  if (!infoMedia.valid || strcmp(infoMedia.state, "idle") == 0) {
-    oled->drawUTF8(0, 34, "Niets afspelen.");
-    drawNavHint();
+  if (!infoMedia.active) {
+    textCenter(F_BOLD, 32, "Er speelt niets");
+    textCenter(F_TEXT, 62, "OK = afspelen");
     return;
   }
-  oled->drawUTF8(0, 28, infoMedia.state);
-  oled->setFont(u8g2_font_7x13B_tf);
-  drawFit(0, 42, infoMedia.title, 128);
-  oled->setFont(u8g2_font_6x12_tf);
-  drawFit(0, 54, infoMedia.artist, 128);
-  drawNavHint();
+  const char *title = infoMedia.title[0] ? infoMedia.title : "Muziek";
+  int w = width(F_BOLD, title), off = 0;
+  if (w > 126) {                                  // lange titel loopt langs
+    marquee = true;
+    uint32_t cycle = (w + 24) * 45 + 1500, t = (millis() - titleAt) % cycle;
+    off = t < 1500 ? 0 : (t - 1500) / 45;
+    text(F_BOLD, 1 - off + w + 24, 25, title);
+  }
+  text(F_BOLD, 1 - off, 25, title);
+  textFit(F_TEXT, 1, 37, infoMedia.artist, 126);
+  icon(IC_SPEAKER, 1, 42);
+  if (infoMedia.volume >= 0) {
+    char b[8];
+    snprintf(b, sizeof(b), "%d%%", infoMedia.volume);
+    textRight(F_TEXT, 127, 49, b);
+    bar(12, 43, 88, 5, infoMedia.volume);
+  } else {
+    arrowV(13, 43, false);
+    arrowV(23, 43, true);
+    text(F_TEXT, 34, 49, "volume");
+  }
+  if (skipMode) {
+    u8g2_DrawRBox(g, 0, 52, 128, 12, 1);
+    color(0);
+    arrowH(3, 54, false);
+    text(F_TEXT, 10, 62, "vorige");
+    textRight(F_TEXT, 117, 62, "volgende");
+    arrowH(121, 54, true);
+    color(1);
+  } else {
+    text(F_TEXT, 1, 62, infoMedia.playing ? "OK pauze" : "OK speel");
+    textRight(F_TEXT, 127, 62, infoMedia.playing ? "speelt" : "gepauzeerd");
+  }
+}
+
+static void cell(int i, const char *label, const char *value) {
+  int x = i % 2 * 66 + 1, y = 14 + i / 2 * 26;
+  text(F_TEXT, x, y + 9, label);
+  textFit(F_BOLD, x, y + 21, value, 61);
+}
+static void drawHouse() {
+  char v[24];
+  number(v, sizeof(v), infoEnergy.powerW, 0, " W");
+  cell(0, "Stroom nu", v);
+  number(v, sizeof(v), infoEnergy.todayKwh, 1, " kWh");
+  cell(1, "Vandaag", v);
+  number(v, sizeof(v), infoClimate.tempIn, 1, "°");
+  if (!isnan(infoClimate.humidity)) snprintf(v + strlen(v), sizeof(v) - strlen(v), " %.0f%%", infoClimate.humidity);
+  cell(2, "Binnen", v);
+  number(v, sizeof(v), infoClimate.tempOut, 1, "°");
+  cell(3, "Buiten", v);
+  for (int y = 14; y < 64; y += 2) u8g2_DrawPixel(g, 63, y);
+  dots(38);
 }
 
 static void drawNotify() {
-  drawStatusBar("Melding");
-  oled->setFont(u8g2_font_6x12_tf);
-  if (!infoNotify.valid) {
-    oled->drawUTF8(0, 34, "Geen meldingen.");
-    drawNavHint();
+  textFit(F_BOLD, 1, 25, infoNotify.title, 126);
+  // bericht over twee regels, afbreken op een spatie
+  char line[100];
+  strlcpy(line, infoNotify.msg, sizeof(line));
+  if (width(F_TEXT, line) <= 126) text(F_TEXT, 1, 37, line);
+  else {
+    char *cut = nullptr;
+    for (char *p = strchr(line, ' '); p; p = strchr(p + 1, ' ')) {
+      *p = '\0';
+      bool fits = width(F_TEXT, line) <= 126;
+      *p = ' ';
+      if (!fits) break;
+      cut = p;
+    }
+    if (cut) {
+      *cut = '\0';
+      text(F_TEXT, 1, 37, line);
+      textFit(F_TEXT, 1, 48, cut + 1, 126);
+    } else textFit(F_TEXT, 1, 37, line, 126);
+  }
+  text(F_TEXT, 1, 62, "OK = gelezen");
+}
+
+static const char *const HELP[][2] = {
+  {"", "lamp kiezen"}, {"OK", "aan of uit"}, {"OK vast", "dimmen, timer"},
+  {"", "andere pagina"}, {"F1-F4", "vaste lamp"}, {"F3+F4", "instellingen"}, {"F1+F2", "wifi koppelen"},
+};
+static const uint8_t HELP_ROWS = sizeof(HELP) / sizeof(HELP[0]);
+
+static void drawHelp() {
+  for (int r = 0; r < 4 && helpTop + r < HELP_ROWS; r++) {
+    int i = helpTop + r, y = 25 + r * 12;
+    if (i == 0) { arrowV(1, y - 7, false); arrowV(10, y - 7, true); }
+    else if (i == 3) { arrowH(3, y - 7, false); arrowH(10, y - 7, true); }
+    else text(F_BOLD, 1, y, HELP[i][0]);
+    text(F_TEXT, 47, y, HELP[i][1]);
+  }
+  box(126, 14 + helpTop * 42 / (HELP_ROWS - 4), 2, 8);
+}
+
+static void drawSettings() {
+  header("Instellingen", FW_VERSION);
+  int start = constrain((int)setItem - 1, 0, SET_ROWS - 3);
+  for (int r = 0; r < 3; r++) {
+    int i = start + r, y = 14 + r * 17;
+    uint8_t fg = 1;
+    if (i == setItem) { u8g2_DrawRBox(g, 0, y, 124, 16, 1); fg = 0; }
+    color(fg);
+    char v[24] = "";
+    const char *label = "";
+    switch (i) {
+      case 0: {
+        label = "Slaap na";
+        uint16_t s = powerTimeoutSeconds();
+        snprintf(v, sizeof(v), s < 60 ? "%u sec" : "%u min", s < 60 ? s : s / 60);
+        break;
+      }
+      case 1: label = "Altijd aan"; toggle(101, y + 4, powerAlwaysOn(), false, fg); break;
+      case 2: label = "Grote letters"; toggle(101, y + 4, powerBigText(), false, fg); break;
+      case 3: label = "IP"; strlcpy(v, wlanConnected() ? wlanIp().c_str() : "geen wifi", sizeof(v)); break;
+      case 4: label = "Webcode"; strlcpy(v, settings.code.c_str(), sizeof(v)); break;
+    }
+    text(F_BOLD, 5, y + 12, label);
+    if (v[0]) textRight(F_TEXT, 120, y + 12, v);
+    color(1);
+  }
+  box(126, 14 + setItem * 42 / (SET_ROWS - 1), 2, 8);
+}
+
+// Koppelen: QR-code waarmee een telefoon meteen verbinding maakt met het instelnetwerk.
+static void drawSetup() {
+  if (wlanApClients()) {
+    header("Verbonden", "");
+    text(F_TEXT, 2, 27, "Kies op je telefoon");
+    text(F_TEXT, 2, 38, "jouw wifi. Geen pagina?");
+    text(F_TEXT, 2, 49, "Open in de browser:");
+    text(F_BOLD, 2, 62, wlanApIp().c_str());
     return;
   }
-  oled->setFont(u8g2_font_7x13B_tf);
-  drawFit(0, 28, infoNotify.title, 128);
-  oled->setFont(u8g2_font_6x12_tf);
-  // 2 regels voor bericht
-  String msg(infoNotify.msg);
-  if (oled->getUTF8Width(msg.c_str()) <= 128) {
-    oled->drawUTF8(0, 42, msg.c_str());
-  } else {
-    // knip op ~21 tekens per regel
-    int cut = min((int)msg.length(), 21);
-    while (cut > 0 && msg[cut] != ' ') cut--;
-    if (cut == 0) cut = 21;
-    drawFit(0, 42, msg.substring(0, cut).c_str(), 128);
-    drawFit(0, 54, msg.substring(cut + 1).c_str(), 128);
+  static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(4)];
+  static char made[96] = "";
+  char want[96];
+  snprintf(want, sizeof(want), "WIFI:T:WPA;S:%s;P:%s;;", wlanApSsid().c_str(), settings.code.c_str());
+  if (strcmp(want, made)) {
+    uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(4)];
+    if (!qrcodegen_encodeText(want, tmp, qr, qrcodegen_Ecc_LOW, 1, 3, qrcodegen_Mask_AUTO, true)) return;
+    strlcpy(made, want, sizeof(made));
   }
-  drawNavHint();
+  int size = qrcodegen_getSize(qr), m = (64 - size * 2) / 2;
+  box(0, 0, 64, 64);
+  color(0);
+  for (int y = 0; y < size; y++)
+    for (int x = 0; x < size; x++)
+      if (qrcodegen_getModule(qr, x, y)) box(m + x * 2, m + y * 2, 2, 2);
+  color(1);
+  text(F_BOLD, 69, 11, "Scan met");
+  text(F_BOLD, 69, 22, "je telefoon");
+  text(F_TEXT, 69, 37, "of code:");
+  char half[5] = "";
+  strlcpy(half, settings.code.c_str(), sizeof(half));
+  text(F_BOLD, 69, 49, half);
+  if (settings.code.length() > 4) text(F_BOLD, 69, 60, settings.code.c_str() + 4);
+}
+
+// Heeft OK vasthouden hier een functie?
+static bool holdWorks() {
+  if (rt.setupMode) return false;
+  if (view != VIEW_TABS) return true;
+  return (tab == TAB_LAMPS && deviceCount) || (tab == TAB_MEDIA && infoMedia.active && !skipMode);
+}
+
+static void strip() {
+  color(0); box(0, 47, 128, 17);
+  color(1); u8g2_DrawRBox(g, 0, 50, 128, 14, 1);
+}
+static void drawOverlay() {
+  uint32_t held = holdWorks() ? hwKeyHeldMs(KEY_OK) : 0;
+  if (held > 220) {                                // laat zien dat vasthouden iets doet
+    strip();
+    color(0);
+    textCenter(F_BOLD, 60, view == VIEW_TABS ? "Blijf vasthouden" : "Terug...");
+    box(2, 62, 124 * min<uint32_t>(held, KeyLogic::LONG_MS) / KeyLogic::LONG_MS, 1);
+    color(1);
+  } else if (toast[0] && millis() - toastAt < 2000) {
+    strip();
+    color(0);
+    if (width(F_BOLD, toast) <= 122) textCenter(F_BOLD, 61, toast);
+    else textFit(F_TEXT, 3, 61, toast, 122);
+    color(1);
+  }
 }
 
 // ── publiek ──────────────────────────────────────────────
-
 void uiBegin() {
-  currentPage = PAGE_HOME;
-  uiDeviceSel = 0;
+  g = oled ? oled->getU8g2() : nullptr;
+  view = VIEW_TABS;
+  tab = TAB_LAMPS;
+  if (selected >= deviceCount) selected = 0;
+  titleAt = millis();
+}
+
+void uiToast(const char *t) {
+  strlcpy(toast, t, sizeof(toast));
+  toastAt = millis();
+}
+
+void uiHintMore() {
+  if (hintsShown >= 6) return;
+  hintsShown++;
+  uiToast("Houd OK vast: dimmen");
+}
+
+void uiDevicesChanged() {
+  if (selected >= deviceCount) selected = 0;
+  if (view == VIEW_LAMP) view = VIEW_TABS;
+}
+
+void uiToggleSettings() {
+  if (rt.setupMode) return;
+  view = view == VIEW_SETTINGS ? VIEW_TABS : VIEW_SETTINGS;
+  setItem = 0;
+}
+
+bool uiAnimating() {
+  return marquee || rt.connecting || hwKeyHeldMs(KEY_OK) > 150 || (toast[0] && millis() - toastAt < 2200);
 }
 
 void uiDraw() {
-  if (!oled) return;
-  oled->clearBuffer();
-  if (ipVisible) {
-    drawIp();
-    oled->sendBuffer();
-    return;
-  }
-  if ((!settingsHasWifi() || rt.setupMode) && wlanApActive()) {
-    drawSetup();
-    oled->sendBuffer();
-    return;
-  }
-  switch (currentPage) {
-    case PAGE_DEVICE_MENU: drawDeviceMenu(); break;
-    case PAGE_HOME:    drawHome();    break;
-    case PAGE_DEVICES: drawDevices(); break;
-    case PAGE_TIMER:   drawTimer();   break;
-    case PAGE_ENERGY:  drawEnergy();  break;
-    case PAGE_CLIMATE: drawClimate(); break;
-    case PAGE_MEDIA:   drawMedia();   break;
-    case PAGE_NOTIFY:  drawNotify();  break;
-    default: break;
-  }
-  oled->sendBuffer();
-}
-
-void uiDrawCached() {
-  if (!oled) return;
-  oled->clearBuffer();
-  oled->setFont(u8g2_font_7x13B_tf);
-  extern RtcCache rtcCache;
-  if (sleepHasCache()) {
-    oled->drawUTF8(0, 11, rtcCache.clockStr);
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%u%%", rtcCache.batPct);
-    int bw = oled->getUTF8Width(buf);
-    oled->drawUTF8(128 - bw, 11, buf);
-    oled->drawHLine(0, 13, 128);
-    oled->setFont(u8g2_font_6x12_tf);
-    oled->drawUTF8(0, 30, rtcCache.haStatus);
-    oled->drawUTF8(0, 44, "Verbinden...");
-  } else {
-    oled->drawUTF8(0, 30, "Opstarten...");
-  }
-  oled->sendBuffer();
-}
-
-static void showFeedback(const String &text) {
-  feedback = text;
-  feedbackAt = millis();
-}
-
-void uiLoop() {
-  if (pendingFavorite < 0) return;
-  if (millis() - pendingAt > 15000) {
-    pendingFavorite = -1;
-    showFeedback("Geen HA verbinding");
-  } else if (haConnected()) {
-    int i = favorites[pendingFavorite];
-    pendingFavorite = -1;
-    if (i >= 0 && i < deviceCount) {
-      haPublishCmd("toggle", devices[i].entityId);
-      showFeedback("Opdracht verstuurd");
+  if (!g) return;
+  marquee = false;
+  if (!tabVisible(tab)) tab = TAB_LAMPS;
+  if (view == VIEW_LAMP && selected >= deviceCount) view = VIEW_TABS;
+  u8g2_ClearBuffer(g);
+  u8g2_SetFontMode(g, 1);
+  color(1);
+  if (rt.setupMode) drawSetup();
+  else if (view == VIEW_SETTINGS) drawSettings();
+  else if (view == VIEW_LAMP) drawLamp();
+  else {
+    drawTop();
+    switch (tab) {
+      case TAB_LAMPS:  drawLamps(); break;
+      case TAB_MEDIA:  drawMedia(); break;
+      case TAB_HOUSE:  drawHouse(); break;
+      case TAB_NOTIFY: drawNotify(); break;
+      default:         drawHelp(); break;
     }
+  }
+  if (!rt.setupMode) drawOverlay();
+  u8g2_SendBuffer(g);
+}
+
+void uiMessage(const char *l1, const char *l2) {
+  if (!g) return;
+  u8g2_ClearBuffer(g);
+  u8g2_SetFontMode(g, 1);
+  color(1);
+  textCenter(F_BOLD, 29, l1);
+  textCenter(F_TEXT, 44, l2);
+  u8g2_SendBuffer(g);
+}
+
+// ── bediening ────────────────────────────────────────────
+static void keySettings(int ud, int lr, bool ok, bool okLong) {
+  if (okLong) { view = VIEW_TABS; return; }
+  setItem = constrain((int)setItem + ud, 0, SET_ROWS - 1);
+  if (!lr && !ok) return;
+  if (setItem == 0) {
+    const int n = sizeof(SLEEPS) / sizeof(SLEEPS[0]);
+    int i = 0;
+    while (i < n - 1 && SLEEPS[i] != powerTimeoutSeconds()) i++;
+    powerSetTimeoutSeconds(SLEEPS[(i + (lr ? lr : 1) + n) % n]);
+  } else if (setItem == 1) powerSetAlwaysOn(!powerAlwaysOn());
+  else if (setItem == 2) powerSetBigText(!powerBigText());
+}
+
+static void keyLamp(int ud, int lr, bool ok, bool okLong, bool repeat) {
+  if (okLong) { view = VIEW_TABS; return; }
+  DeviceInfo &d = devices[selected];
+  LampPage pages[3];
+  uint8_t n = lampPages(d, pages);
+  if (lampItem >= n) lampItem = n - 1;
+  if (ud && !repeat) lampItem = constrain((int)lampItem + ud, 0, n - 1);
+  LampPage p = pages[lampItem];
+  if (p == LP_DIM) {
+    if (lr) actDim(selected, lr * 5);
+    if (ok) actSwitch(selected, false);
+    return;
+  }
+  if (d.timerAt) {
+    if (ok) actTimerStop(selected);
+    return;
+  }
+  if (p == LP_IN) {
+    stepIn = constrain((int)stepIn + lr, 0, (int)(sizeof(STEPS) / sizeof(STEPS[0])) - 1);
+    if (ok) actTimerIn(selected, STEPS[stepIn]);
+  } else {
+    timeAt = (timeAt + lr * 15 + 1440) % 1440;
+    if (ok) actTimerAt(selected, timeAt);
+  }
+}
+
+static void keyTabs(int ud, int lr, bool ok, bool okLong, bool repeat) {
+  if (tab == TAB_MEDIA && skipMode) {
+    if (ok || okLong) skipMode = false;
+    else if (lr && !repeat) actMedia(lr > 0 ? "media_next_track" : "media_previous_track");
+    return;
+  }
+  if (lr) {
+    if (!repeat) goTab(lr);
+    return;
+  }
+  switch (tab) {
+    case TAB_LAMPS:
+      if (!deviceCount) return;
+      selected = constrain((int)selected + ud, 0, deviceCount - 1);
+      if (ok) actSwitch(selected, false);
+      if (okLong) { view = VIEW_LAMP; lampItem = 0; }
+      break;
+    case TAB_MEDIA:
+      if (ud && infoMedia.active) actVolume(-ud * 5);
+      if (ok) actMedia("media_play_pause");
+      if (okLong && infoMedia.active) skipMode = true;
+      break;
+    case TAB_NOTIFY:
+      if (ok) {
+        infoNotify.valid = false;
+        haClearNotify();
+        tab = TAB_LAMPS;
+      }
+      break;
+    case TAB_HELP:
+      helpTop = constrain((int)helpTop + ud, 0, HELP_ROWS - 4);
+      break;
+    default: break;
   }
 }
 
 void uiHandleKey(uint8_t key, Press type) {
-  sleepResetIdle();
-  if (ipVisible) {
+  if (rt.setupMode) return;
+  int f = key == KEY_F1 ? 0 : key == KEY_F2 ? 1 : key == KEY_F3 ? 2 : key == KEY_F4 ? 3 : -1;
+  if (f >= 0) {
     if (type != Press::Short) return;
-    if (key == KEY_UP) powerItem = 0;
-    else if (key == KEY_DOWN) powerItem = 1;
-    else if (key == KEY_OK || key == KEY_LEFT || key == KEY_RIGHT) {
-      if (powerItem == 1) powerSetAlwaysOn(!powerAlwaysOn());
-      else {
-        const int count = sizeof(powerTimes) / sizeof(powerTimes[0]);
-        int i = 0;
-        while (i < count && powerTimes[i] != powerTimeoutSeconds()) i++;
-        int step = key == KEY_LEFT ? -1 : 1;
-        i = (i + step + count) % count;
-        powerSetTimeoutSeconds(powerTimes[i]);
-      }
-    }
+    if (favorites[f] < 0 || favorites[f] >= deviceCount) {
+      char msg[24];
+      snprintf(msg, sizeof(msg), "F%d is nog leeg", f + 1);
+      uiToast(msg);
+    } else actSwitch(favorites[f], true);
     return;
   }
-  // F-toetsen werken op alle pagina's. Een korte druk tijdens het verbinden
-  // wordt maximaal 15 seconden bewaard.
-  if (key == KEY_F1 || key == KEY_F2 || key == KEY_F3 || key == KEY_F4) {
-    if (type != Press::Short) return;
-    int f = key == KEY_F1 ? 0 : key == KEY_F2 ? 1 : key == KEY_F3 ? 2 : 3;
-    int i = favorites[f];
-    if (i < 0 || i >= deviceCount) { showFeedback("Geen koppeling"); return; }
-    if (haConnected()) {
-      haPublishCmd("toggle", devices[i].entityId);
-      showFeedback("Opdracht verstuurd");
-    } else {
-      pendingFavorite = f;
-      pendingAt = millis();
-      showFeedback("Wacht op HA...");
-    }
-    return;
-  }
-
-  switch (currentPage) {
-    // ── Home ──
-    case PAGE_HOME:
-      if (key == KEY_UP && uiDeviceSel > 0) uiDeviceSel--;
-      else if (key == KEY_DOWN && uiDeviceSel + 1 < deviceCount) uiDeviceSel++;
-      else if (key == KEY_OK && deviceCount) { menuItem = 0; currentPage = PAGE_DEVICE_MENU; }
-      else if (key == KEY_RIGHT) currentPage = PAGE_ENERGY;
-      else if (key == KEY_LEFT) currentPage = PAGE_NOTIFY;
-      break;
-
-    case PAGE_DEVICE_MENU:
-      if (!deviceCount || uiDeviceSel >= deviceCount) { currentPage = PAGE_HOME; break; }
-      if (key == KEY_LEFT) currentPage = PAGE_HOME;
-      else if (key == KEY_UP && menuItem > 0) menuItem--;
-      else if (key == KEY_DOWN && menuItem < 3) menuItem++;
-      else if (menuItem == 1 && (key == KEY_RIGHT || key == KEY_OK)) {
-        brightness = brightness >= 100 ? 10 : brightness + 10;
-        if (haConnected()) haPublishBrightness(devices[uiDeviceSel].entityId, brightness);
-        else showFeedback("Geen HA verbinding");
-      } else if (key == KEY_OK && menuItem == 0) {
-        if (haConnected()) haPublishCmd("toggle", devices[uiDeviceSel].entityId);
-        else showFeedback("Geen HA verbinding");
-      } else if (key == KEY_OK && menuItem >= 2) {
-        uiTimerMode = menuItem - 2;
-        currentPage = PAGE_TIMER;
-      }
-      break;
-
-    // ── Apparaten ──
-    case PAGE_DEVICES:
-      if (key == KEY_UP && uiDeviceSel > 0)
-        uiDeviceSel--;
-      else if (key == KEY_DOWN && uiDeviceSel + 1 < deviceCount)
-        uiDeviceSel++;
-      else if (key == KEY_OK && type == Press::Short && uiDeviceSel < deviceCount) {
-        // toggle apparaat
-        haPublishCmd("toggle", devices[uiDeviceSel].entityId);
-      }
-      else if (key == KEY_RIGHT) currentPage = PAGE_TIMER;
-      else if (key == KEY_LEFT)  currentPage = PAGE_HOME;
-      // F1-F4 sneltoetsen
-      else if (key == KEY_F1 && favorites[0] >= 0)
-        haPublishCmd("toggle", devices[favorites[0]].entityId);
-      else if (key == KEY_F2 && favorites[1] >= 0)
-        haPublishCmd("toggle", devices[favorites[1]].entityId);
-      else if (key == KEY_F3 && favorites[2] >= 0)
-        haPublishCmd("toggle", devices[favorites[2]].entityId);
-      else if (key == KEY_F4 && favorites[3] >= 0)
-        haPublishCmd("toggle", devices[favorites[3]].entityId);
-      break;
-
-    // ── Timer ──
-    case PAGE_TIMER:
-      if (key == KEY_LEFT)  { currentPage = PAGE_HOME; break; }
-      if (key == KEY_RIGHT) { currentPage = PAGE_ENERGY;  break; }
-      if (key == KEY_OK && type == Press::Long) {
-        uiTimerMode = 1 - uiTimerMode;
-        break;
-      }
-      if (uiTimerMode == 0) {           // "uit over"
-        if (key == KEY_UP)   uiTimerMinutes = min((uint16_t)480,
-                                                  (uint16_t)(uiTimerMinutes + 5));
-        if (key == KEY_DOWN) uiTimerMinutes = max((uint16_t)5,
-                                                  (uint16_t)(uiTimerMinutes - 5));
-        if (key == KEY_OK && type == Press::Short && uiDeviceSel < deviceCount) {
-          haPublishTimerIn(devices[uiDeviceSel].entityId, uiTimerMinutes);
-          currentPage = PAGE_HOME;
-        }
-      } else {                           // "uit om"
-        if (key == KEY_UP)   uiTimerMin = (uiTimerMin + 15) % 60;
-        if (key == KEY_DOWN) {
-          if (uiTimerMin >= 15) uiTimerMin -= 15;
-          else { uiTimerMin = 45; uiTimerHour = (uiTimerHour + 23) % 24; }
-        }
-        if (key == KEY_UP && uiTimerMin == 0)
-          uiTimerHour = (uiTimerHour + 1) % 24;
-        if (key == KEY_OK && type == Press::Short && uiDeviceSel < deviceCount) {
-          char t[6];
-          snprintf(t, sizeof(t), "%02u:%02u", uiTimerHour, uiTimerMin);
-          haPublishTimerAt(devices[uiDeviceSel].entityId, t);
-          currentPage = PAGE_HOME;
-        }
-      }
-      break;
-
-    // ── Info-pagina's ──
-    case PAGE_ENERGY:
-      if (key == KEY_LEFT)  currentPage = PAGE_HOME;
-      if (key == KEY_RIGHT) currentPage = PAGE_CLIMATE;
-      break;
-    case PAGE_CLIMATE:
-      if (key == KEY_LEFT)  currentPage = PAGE_ENERGY;
-      if (key == KEY_RIGHT) currentPage = PAGE_MEDIA;
-      break;
-    case PAGE_MEDIA:
-      if (key == KEY_LEFT)  currentPage = PAGE_CLIMATE;
-      if (key == KEY_RIGHT) currentPage = PAGE_NOTIFY;
-      break;
-    case PAGE_NOTIFY:
-      if (key == KEY_LEFT)  currentPage = PAGE_MEDIA;
-      if (key == KEY_RIGHT) currentPage = PAGE_HOME;
-      break;
-
-    default: break;
-  }
+  bool move = type == Press::Down || type == Press::Repeat;
+  int ud = !move ? 0 : key == KEY_DOWN ? 1 : key == KEY_UP ? -1 : 0;
+  int lr = !move ? 0 : key == KEY_RIGHT ? 1 : key == KEY_LEFT ? -1 : 0;
+  bool ok = key == KEY_OK && type == Press::Short, okLong = key == KEY_OK && type == Press::Long;
+  if (!ud && !lr && !ok && !okLong) return;
+  if (view == VIEW_SETTINGS) keySettings(ud, lr, ok, okLong);
+  else if (view == VIEW_LAMP) keyLamp(ud, lr, ok, okLong, type == Press::Repeat);
+  else keyTabs(ud, lr, ok, okLong, type == Press::Repeat);
 }

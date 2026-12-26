@@ -1,5 +1,6 @@
 #include "remote_settings.h"
 #include <Preferences.h>
+#include <esp_random.h>
 
 Settings settings;
 static Preferences prefs;
@@ -14,6 +15,7 @@ void settingsLoad() {
   settings.mqttUser = prefs.getString("muser", "");
   settings.mqttPass = prefs.getString("mpass", "");
   settings.name     = prefs.getString("name", "Wifi-afstandsbediening");
+  settings.code     = prefs.getString("code", "");
   prefs.end();
   if (settings.name.isEmpty()) settings.name = "Wifi-afstandsbediening";
 }
@@ -35,6 +37,17 @@ void settingsClear() {
   prefs.clear();
   prefs.end();
   settings = Settings();
+}
+
+void settingsEnsureCode() {
+  if (settings.code.length() == 8) return;
+  // Zonder tekens die op elkaar lijken (0/o, 1/l/i).
+  static const char ABC[] = "abcdefghjkmnpqrstuvwxyz23456789";
+  settings.code = "";
+  for (int i = 0; i < 8; i++) settings.code += ABC[esp_random() % (sizeof(ABC) - 1)];
+  prefs.begin(NS, false);
+  prefs.putString("code", settings.code);
+  prefs.end();
 }
 
 bool settingsHasWifi() { return settings.wifiSsid.length() > 0; }

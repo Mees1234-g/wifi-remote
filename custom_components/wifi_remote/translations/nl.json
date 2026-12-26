@@ -24,7 +24,7 @@
     "step": {
       "init": {
         "title": "Apparaten instellen",
-        "description": "Houd de afstandsbediening wakker tijdens het opslaan. Kies maximaal acht lampen of schakelaars in totaal. F1–F4 worden automatisch toegevoegd.",
+        "description": "Houd de afstandsbediening wakker tijdens het opslaan. Kies maximaal acht lampen of schakelaars in totaal. F1–F4 worden automatisch toegevoegd. Kies ook de mediaplayer die je met de muziekpagina wilt bedienen.",
         "data": {
           "devices": "Apparaten",
           "f1": "F1",
@@ -43,7 +43,7 @@
     "error": {
       "too_many": "Kies maximaal acht apparaten.",
       "unknown_entity": "Een apparaat is niet meer beschikbaar.",
-      "device_unavailable": "Geen bevestiging ontvangen. Houd de afstandsbediening wakker en gebruik firmware 0.4.4 of nieuwer."
+      "device_unavailable": "Geen bevestiging ontvangen. Houd de afstandsbediening wakker en gebruik firmware 0.5.0 of nieuwer."
     }
   }
 }

@@ -85,7 +85,12 @@ class WifiRemoteOptionsFlow(config_entries.OptionsFlow):
                 errors["base"] = "unknown_entity"
             else:
                 names = []
+                # Zelfgekozen namen van lampen die er al op stonden blijven bewaard.
+                current = dict(zip(remote.config.get("entities", []), remote.config.get("names", [])))
                 for entity_id in devices:
+                    if current.get(entity_id):
+                        names.append(current[entity_id])
+                        continue
                     state = self.hass.states.get(entity_id)
                     name = state.attributes.get("friendly_name", entity_id)
                     names.append(str(name).encode("utf-8")[:23].decode("utf-8", "ignore"))

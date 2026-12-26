@@ -15,20 +15,16 @@ static const char *const KEY_IDS[KEY_COUNT]   = {"f3", "down", "f4", "f1", "ok",
 
 // Spanningsdeler met twee gelijke weerstanden -> factor 2. Pas aan na meten met een multimeter.
 static const float VBAT_FACTOR = 2.0f;
-// Zo lang moet een knop vast worden gehouden voor een "lange druk".
-static const uint32_t LONG_MS = 600;
 
 // ---------- display ----------
 U8G2 *oled = nullptr;
 static uint8_t oledAddr = 0;
 static const char *oledType = "geen";
 
-const char *hwDisplayType() { return oledType; }
-
-static void displayBegin() {
+void hwDisplayBegin() {
   pinMode(PIN_DISP_EN, OUTPUT);
   digitalWrite(PIN_DISP_EN, LOW);   // Q1 open -> 3V3 naar het display
-  delay(100);
+  delay(60);
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
 
   for (uint8_t a : {0x3C, 0x3D}) {
@@ -71,68 +67,62 @@ static uint16_t scanMatrix() {
   return bits;
 }
 
-static uint16_t stable = 0, lastRaw = 0;
-static uint16_t longDone = 0, suppressed = 0;
-static uint32_t tScan = 0;
-static uint32_t downAt[KEY_COUNT];
+// De knoppen worden in een eigen taak gelezen. Zo gaat er geen druk verloren
+// als het verbinden met wifi of MQTT even duurt.
+static KeyLogic logic;
+static QueueHandle_t keyQueue = nullptr;
+static SemaphoreHandle_t keyLock = nullptr;
+static volatile bool keysRun = false, keysIdle = true;
 
-static KeyEvent queue[8];
-static uint8_t qHead = 0, qTail = 0;
-
-static void push(uint8_t k, Press p) {
-  uint8_t next = (qHead + 1) & 7;
-  if (next == qTail) return;   // wachtrij vol
-  queue[qHead] = {k, p};
-  qHead = next;
-}
-
-static void updateKeys() {
-  uint32_t now = millis();
-  if (now - tScan < 10) return;
-  tScan = now;
-
+static void feedKeys() {
   uint16_t raw = scanMatrix();
-  if (raw == lastRaw && raw != stable) {   // twee keer hetzelfde gelezen = ontdenderd
-    uint16_t pressed  = raw & ~stable;
-    uint16_t released = stable & ~raw;
-    for (uint8_t i = 0; i < KEY_COUNT; i++) {
-      uint16_t bit = 1u << i;
-      if (pressed & bit) {
-        downAt[i] = now;
-        longDone &= ~bit;
-      }
-      if (released & bit) {
-        if (!(suppressed & bit) && !(longDone & bit)) push(i, Press::Short);
-        suppressed &= ~bit;
-        longDone &= ~bit;
-      }
-    }
-    stable = raw;
-    // Meerdere knoppen tegelijk = toetscombinatie: dan geen losse knopgebeurtenissen.
-    if (__builtin_popcount(stable) >= 2) suppressed |= stable;
-  }
-  lastRaw = raw;
-
-  for (uint8_t i = 0; i < KEY_COUNT; i++) {
-    uint16_t bit = 1u << i;
-    if ((stable & bit) && !(longDone & bit) && !(suppressed & bit) && now - downAt[i] >= LONG_MS) {
-      push(i, Press::Long);
-      longDone |= bit;
-    }
-  }
+  xSemaphoreTake(keyLock, portMAX_DELAY);
+  logic.feed(raw, millis(), [](KeyEvent ev) { xQueueSend(keyQueue, &ev, 0); });
+  xSemaphoreGive(keyLock);
 }
 
-bool hwPollKeys(KeyEvent &ev) {
-  updateKeys();
-  if (qTail == qHead) return false;
-  ev = queue[qTail];
-  qTail = (qTail + 1) & 7;
-  return true;
+static void keyTask(void *) {
+  while (keysRun) {
+    feedKeys();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  keysIdle = true;
+  vTaskDelete(nullptr);
 }
 
-uint16_t hwKeysDown() {
-  updateKeys();
-  return stable;
+void hwKeysBegin(bool fromSleep) {
+  for (int r = 0; r < 3; r++) pinMode(ROWS[r], INPUT);
+  for (int c = 0; c < 3; c++) pinMode(COLS[c], INPUT_PULLUP);
+  keyQueue = xQueueCreate(16, sizeof(KeyEvent));
+  keyLock = xSemaphoreCreateMutex();
+  delay(1);
+  if (fromSleep) {
+    // De pijlen en OK maken hem alleen wakker; F1-F4 schakelen meteen.
+    const uint16_t fkeys = (1u << KEY_F1) | (1u << KEY_F2) | (1u << KEY_F3) | (1u << KEY_F4);
+    logic.ignore(scanMatrix() & ~fkeys);
+    feedKeys();
+    delay(10);
+    feedKeys();
+  }
+  keysRun = true;
+  keysIdle = false;
+  xTaskCreatePinnedToCore(keyTask, "knoppen", 3072, nullptr, 3, nullptr, 1);
+}
+
+void hwKeysStop() {
+  keysRun = false;
+  for (int i = 0; i < 50 && !keysIdle; i++) delay(2);
+}
+
+bool hwPollKeys(KeyEvent &ev) { return keyQueue && xQueueReceive(keyQueue, &ev, 0) == pdTRUE; }
+
+uint16_t hwKeysDown() { return logic.down(); }
+
+uint32_t hwKeyHeldMs(uint8_t key) {
+  xSemaphoreTake(keyLock, portMAX_DELAY);
+  uint32_t ms = logic.heldMs(key, millis());
+  xSemaphoreGive(keyLock);
+  return ms;
 }
 
 const char *keyName(uint8_t key) { return key < KEY_COUNT ? KEY_NAMES[key] : "?"; }
@@ -154,10 +144,4 @@ uint8_t hwBatteryPercent(float v) {
     if (v <= V[i]) return (uint8_t)(P[i - 1] + (v - V[i - 1]) / (V[i] - V[i - 1]) * (P[i] - P[i - 1]) + 0.5f);
   }
   return 100;
-}
-
-void hwBegin() {
-  for (int r = 0; r < 3; r++) pinMode(ROWS[r], INPUT);
-  for (int c = 0; c < 3; c++) pinMode(COLS[c], INPUT_PULLUP);
-  displayBegin();
 }

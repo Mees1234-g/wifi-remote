@@ -7,6 +7,9 @@
 #include "remote_ha.h"
 #include "remote_hw.h"
 #include "remote_devices.h"
+#include "remote_actions.h"
+#include "remote_sleep.h"
+#include "remote_ui.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <HTTPUpdateServer.h>
@@ -27,12 +30,36 @@ static void sendJson(JsonDocument &doc) {
   server.send(200, "application/json", out);
 }
 
+// Op je thuisnetwerk vraagt de pagina om de webcode (te zien bij Instellingen op het scherm).
+// Wie op het instelnetwerk zit, heeft die code al gebruikt om te verbinden.
+static bool allowed() {
+  if (wlanApActive() && server.client().localIP() == WiFi.softAPIP()) return true;
+  if (settings.code.length() && server.authenticate("admin", settings.code.c_str())) return true;
+  server.requestAuthentication(DIGEST_AUTH, "Wifi-afstandsbediening", "Code nodig: kijk op het scherm bij Instellingen (F3 + F4).");
+  return false;
+}
+
+// Opdrachten alleen van onze eigen pagina: een andere website kan deze kop niet meesturen.
+static bool allowedPost() {
+  if (!allowed()) return false;
+  if (server.header("X-Remote") == "1") {
+    sleepResetIdle();
+    return true;
+  }
+  server.send(403, "text/plain", "Niet toegestaan");
+  return false;
+}
+
 static void handleRoot() {
+  if (!allowed()) return;
+  sleepResetIdle();
   server.sendHeader("Cache-Control", "no-store");
   server.send_P(200, "text/html; charset=utf-8", PAGE_HTML);
 }
 
 static void handleStatus() {
+  if (!allowed()) return;
+  if (server.arg("active") == "1") sleepResetIdle();   // iemand is met de pagina bezig
   JsonDocument doc;
   doc["id"] = deviceId();
   doc["fw"] = FW_VERSION;
@@ -60,6 +87,7 @@ static void handleStatus() {
 
 // Wachtwoorden gaan nooit terug naar de browser; alleen of er een is opgeslagen.
 static void handleConfig() {
+  if (!allowed()) return;
   JsonDocument doc;
   doc["ssid"] = settings.wifiSsid;
   doc["hasPass"] = settings.wifiPass.length() > 0;
@@ -72,6 +100,8 @@ static void handleConfig() {
 }
 
 static void handleScan() {
+  if (!allowed()) return;
+  sleepResetIdle();
   int n = WiFi.scanNetworks();   // duurt 2 à 3 seconden
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
@@ -96,6 +126,7 @@ static void handleScan() {
 }
 
 static void handleSave() {
+  if (!allowedPost()) return;
   String ssid = server.arg("ssid");
   ssid.trim();
   if (ssid.isEmpty()) {
@@ -103,19 +134,24 @@ static void handleSave() {
     return;
   }
   String pass = server.arg("pass");
+  String host = server.arg("mhost");
+  host.trim();
+  String mpass = server.arg("mpass");
+  // Ander brokeradres? Dan nooit stilletjes het oude wachtwoord daarheen sturen.
+  if (host.length() && host != settings.mqttHost && settings.mqttPass.length() && !mpass.length()) {
+    server.send(400, "text/plain", "Je hebt een ander brokeradres ingevuld. Vul ook het MQTT-wachtwoord opnieuw in.");
+    return;
+  }
   // Leeg wachtwoord = oude houden, behalve als je een ander netwerk kiest (dan: open netwerk).
   if (ssid != settings.wifiSsid || pass.length()) settings.wifiPass = pass;
   settings.wifiSsid = ssid;
 
-  String host = server.arg("mhost");
-  host.trim();
   settings.mqttHost = host;
   long port = server.arg("mport").toInt();
   settings.mqttPort = (port > 0 && port < 65536) ? port : 1883;
   String user = server.arg("muser");
   user.trim();
   settings.mqttUser = user;
-  String mpass = server.arg("mpass");
   if (mpass.length()) settings.mqttPass = mpass;
   if (host.isEmpty()) settings.mqttPass = "";
 
@@ -132,6 +168,7 @@ static void handleSave() {
 }
 
 static void handleReset() {
+  if (!allowedPost()) return;
   settingsClear();
   devicesClearNvs();
   Serial.println("Fabrieksinstellingen, herstarten...");
@@ -142,6 +179,7 @@ static void handleReset() {
 // ── Fase 2/3: apparaat-/favoriet-instellingen ──
 
 static void handleEntitiesGet() {
+  if (!allowed()) return;
   JsonDocument doc;
   JsonArray arr = doc["entities"].to<JsonArray>();
   for (uint8_t i = 0; i < deviceCount; i++) {
@@ -155,33 +193,13 @@ static void handleEntitiesGet() {
 }
 
 static void handleEntitiesSave() {
-  String body = server.arg("plain");
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) {
-    server.send(400, "text/plain", "ongeldige JSON");
+  if (!allowedPost()) return;
+  if (!devicesApplyConfig(server.arg("plain").c_str())) {
+    server.send(400, "text/plain", "Controleer de lijst: alleen light. en switch., geen dubbele, maximaal 8.");
     return;
   }
-  JsonArray arr = doc["entities"].as<JsonArray>();
-  deviceCount = 0;
-  for (JsonObject o : arr) {
-    if (deviceCount >= MAX_DEVICES) break;
-    String eid = o["id"] | "";
-    eid.trim();
-    if (eid.isEmpty()) continue;
-    strlcpy(devices[deviceCount].entityId, eid.c_str(), sizeof(devices[0].entityId));
-    String nm = o["name"] | "";
-    nm.trim();
-    strlcpy(devices[deviceCount].name, nm.c_str(), sizeof(devices[0].name));
-    devices[deviceCount].stateOn = false;
-    devices[deviceCount].stateKnown = false;
-    deviceCount++;
-  }
-  JsonArray fav = doc["favorites"].as<JsonArray>();
-  for (uint8_t i = 0; i < MAX_FAVORITES; i++) {
-    int8_t v = fav[i] | -1;
-    favorites[i] = (v >= 0 && v < (int8_t)deviceCount) ? v : -1;
-  }
-  devicesSaveNvs();
+  actReset();
+  uiDevicesChanged();
   haPublishConfig();
   JsonDocument r;
   r["ok"] = true;
@@ -213,7 +231,8 @@ void webBegin() {
   server.on("/api/reset", HTTP_POST, handleReset);
   server.on("/api/entities", HTTP_GET, handleEntitiesGet);
   server.on("/api/entities", HTTP_POST, handleEntitiesSave);
-  updater.setup(&server, "/update");   // firmware-update via de browser (OTA)
+  updater.setup(&server, "/update", "admin", settings.code);   // firmware-update via de browser
+  server.collectAllHeaders();                                 // nodig voor X-Remote en Origin
   server.onNotFound(handleNotFound);
   server.begin();
   Serial.println("Webserver gestart op poort 80");

@@ -5,6 +5,9 @@
 #include "remote_wlan.h"
 #include "remote_sleep.h"
 #include "remote_devices.h"
+#include "remote_actions.h"
+#include "remote_ui.h"
+#include <Preferences.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <PubSubClient.h>
@@ -14,10 +17,8 @@ static WiFiClient net;
 static PubSubClient mqtt(net);
 static String base;            // wifiremote/<id>
 static String availTopic;      // wifiremote/<id>/status
-static IPAddress resolvedIp;
 static uint32_t lastTry = 0;
-static uint32_t retryMs = 5000;
-static bool discoveryPending = false;
+static uint32_t retryMs = 2000;
 static int lastRc = 0;
 
 static const char *DISCOVERY = "homeassistant";
@@ -75,13 +76,23 @@ static void publishSensor(const char *obj, const char *name, const char *tmpl, c
   }
   if (diagnostic) doc["entity_category"] = "diagnostic";
   if (icon) doc["icon"] = icon;
+  // Hij meldt zich minstens elke 6 uur. Hoort HA 13 uur niets, dan is de accu waarschijnlijk leeg.
+  doc["expire_after"] = 13 * 3600;
   doc["availability_topic"] = availTopic;
   addDevice(doc);
   publishJson(String(DISCOVERY) + "/sensor/" + id + "/" + obj + "/config", doc, true);
 }
 
+// Discovery is "retained": de broker bewaart hem. Alleen opnieuw sturen als er iets veranderd is.
 static void publishDiscovery() {
   String id = deviceId();
+  String sig = String(FW_VERSION) + "|" + settings.name + "|" + wlanIp() + "|" + settings.mqttHost;
+  Preferences p;
+  if (p.begin("disc", true)) {
+    bool same = p.getString("sig", "") == sig;
+    p.end();
+    if (same && sleepIsWakeFromSleep()) return;
+  }
 
   for (uint8_t k = 0; k < KEY_COUNT; k++) {
     // 1) Event-entiteit per knop: zichtbaar op de apparaatpagina en in het logboek.
@@ -115,6 +126,10 @@ static void publishDiscovery() {
   publishSensor("battery_v", "Accuspanning", "{{ value_json.battery_v }}", "voltage", "V", true);
   publishSensor("rssi", "Wifi-signaal", "{{ value_json.rssi }}", "signal_strength", "dBm", true);
   publishSensor("ip", "IP-adres", "{{ value_json.ip }}", nullptr, nullptr, true, "mdi:ip-network");
+  if (p.begin("disc", false)) {
+    if (p.getString("sig", "") != sig) p.putString("sig", sig);
+    p.end();
+  }
   Serial.println("Home Assistant discovery verstuurd");
 }
 
@@ -129,7 +144,7 @@ void haPublishState() {
 }
 
 void haPublishKey(uint8_t key, Press type) {
-  if (!mqtt.connected()) return;
+  if (!mqtt.connected() || (type != Press::Short && type != Press::Long)) return;
   bool lng = type == Press::Long;
   String action = String(keyId(key)) + (lng ? "_long" : "_short");
   mqtt.publish((base + "/action").c_str(), action.c_str(), false);
@@ -141,49 +156,54 @@ void haPublishKey(uint8_t key, Press type) {
 
 void haDisconnect() {
   if (!mqtt.connected()) return;
-  // Status naar "sleeping" zodat HA weet dat we slapen (niet offline/kapot)
-  mqtt.publish(availTopic.c_str(), "online", true);  // blijf "online" - we komen snel terug
+  // Bewust "online" laten staan: slapen is normaal. Blijft hij te lang stil, dan
+  // verlopen de sensoren vanzelf (expire_after).
   haPublishState();
   mqtt.disconnect();
   Serial.println("MQTT: netjes afgesloten voor sleep");
 }
 
 static void onMessage(char *topic, uint8_t *payload, unsigned int len) {
-  // Home Assistant herstart -> discovery opnieuw sturen
-  if (strcmp(topic, "homeassistant/status") == 0 && len == 6 && memcmp(payload, "online", 6) == 0) {
-    discoveryPending = true;
-    return;
-  }
-  // Null-terminate het bericht voor JSON-parsing
+  // Kopie met afsluitende nul: het lezen en versturen delen dezelfde buffer.
+  String sub = String(topic).substring(base.length());
   char *msg = (char *)malloc(len + 1);
   if (!msg) return;
   memcpy(msg, payload, len);
   msg[len] = '\0';
 
-  String t(topic);
-  if (t == base + "/devices")       devicesParseStates(msg);
-  else if (t == base + "/config/set") {
-    if (devicesApplyConfig(msg)) haPublishConfig();
+  if (sub == "/devices") devicesParseStates(msg);
+  else if (sub == "/ack") actAck(msg);
+  else if (sub == "/config/set") {
+    if (devicesApplyConfig(msg)) {
+      actReset();
+      uiDevicesChanged();
+      uiToast("Lampen bijgewerkt");
+      haPublishConfig();
+    }
+    sleepResetIdle();
   }
-  else if (t == base + "/info/energy")  energyParse(msg);
-  else if (t == base + "/info/climate") climateParse(msg);
-  else if (t == base + "/info/media")   mediaParse(msg);
-  else if (t == base + "/notify")       notifyParse(msg);
+  else if (sub == "/info/energy")  energyParse(msg);
+  else if (sub == "/info/climate") climateParse(msg);
+  else if (sub == "/info/media")   mediaParse(msg);
+  else if (sub == "/notify")       notifyParse(msg);
   free(msg);
 }
 
 static bool tryConnect() {
   String host = settings.mqttHost;
-  // ESP32 lost ".local"-namen niet vanzelf op; dat doen we via mDNS.
-  if (host.endsWith(".local")) {
-    IPAddress ip = MDNS.queryHost(host.substring(0, host.length() - 6), 2000);
-    if (ip == IPAddress()) {
-      Serial.printf("MQTT: kan %s niet vinden via mDNS\n", host.c_str());
-      lastRc = -2;
-      return false;
+  // ESP32 lost ".local"-namen niet vanzelf op; dat doen we via mDNS en onthouden we.
+  bool local = host.endsWith(".local");
+  if (local) {
+    if (!rtcCache.mqttIp) {
+      IPAddress ip = MDNS.queryHost(host.substring(0, host.length() - 6), 2000);
+      if (ip == IPAddress()) {
+        Serial.printf("MQTT: kan %s niet vinden via mDNS\n", host.c_str());
+        lastRc = -2;
+        return false;
+      }
+      rtcCache.mqttIp = (uint32_t)ip;
     }
-    resolvedIp = ip;
-    mqtt.setServer(resolvedIp, settings.mqttPort);
+    mqtt.setServer(IPAddress(rtcCache.mqttIp), settings.mqttPort);
   } else {
     mqtt.setServer(settings.mqttHost.c_str(), settings.mqttPort);
   }
@@ -195,105 +215,56 @@ static bool tryConnect() {
   bool ok = mqtt.connect(id.c_str(), user, pass, availTopic.c_str(), 1, true, "offline");
   lastRc = mqtt.state();
   if (!ok) {
+    rtcCache.mqttIp = 0;   // misschien heeft de broker een ander adres gekregen
     Serial.printf("MQTT: mislukt, %s\n", haStatusText().c_str());
     return false;
   }
   lastRc = 0;
   Serial.println("MQTT: verbonden");
   mqtt.publish(availTopic.c_str(), "online", true);
-  mqtt.subscribe("homeassistant/status");
-  // Fase 2/3: abonneer op apparaat- en info-topics
-  mqtt.subscribe((base + "/devices").c_str());
-  mqtt.subscribe((base + "/config/set").c_str());
-  mqtt.subscribe((base + "/info/energy").c_str());
-  mqtt.subscribe((base + "/info/climate").c_str());
-  mqtt.subscribe((base + "/info/media").c_str());
-  mqtt.subscribe((base + "/notify").c_str());
-  publishDiscovery();
+  for (const char *sub : {"/ack", "/devices", "/config/set", "/info/energy", "/info/climate", "/info/media", "/notify"})
+    mqtt.subscribe((base + sub).c_str());
+  // Eerst wat er al klaarstaat (een druk tijdens het verbinden), daarna de rest.
+  actLoop();
+  haPublishConfig();     // hierop stuurt Home Assistant de actuele standen
   haPublishState();
-  haPublishConfig();
-  // Status opslaan in RTC-cache
-  sleepSaveHa("verbonden", true);
+  publishDiscovery();
   return true;
 }
 
 void haBegin() {
   base = "wifiremote/" + deviceId();
   availTopic = base + "/status";
-  mqtt.setBufferSize(1536);   // discovery-berichten zijn groter dan de standaard 256 bytes
+  mqtt.setBufferSize(2048);   // discovery en lampstanden zijn groter dan de standaard 256 bytes
   mqtt.setKeepAlive(30);
-  mqtt.setSocketTimeout(5);
+  mqtt.setSocketTimeout(3);
   mqtt.setCallback(onMessage);
-  net.setConnectionTimeout(3000);   // max 3 s blokkeren als de broker niet antwoordt
+  net.setConnectionTimeout(2000);   // max 2 s blokkeren als de broker niet antwoordt
 }
 
-// ── Fase 2/3: commando's publiceren ──
-
-void haPublishCmd(const char *action, const char *entityId) {
-  if (!mqtt.connected()) return;
-  JsonDocument doc;
-  doc["action"] = action;
-  doc["entity_id"] = entityId;
-  publishJson(base + "/cmd", doc, false);
+bool haPublish(const char *sub, const char *payload) {
+  return mqtt.connected() && mqtt.publish((base + sub).c_str(), payload, false);
 }
 
-void haPublishBrightness(const char *entityId, uint8_t percent) {
-  if (!mqtt.connected()) return;
-  JsonDocument doc;
-  doc["action"] = "brightness";
-  doc["entity_id"] = entityId;
-  doc["percent"] = percent;
-  publishJson(base + "/cmd", doc, false);
-}
-
-void haPublishTimerIn(const char *entityId, uint16_t minutes) {
-  if (!mqtt.connected()) return;
-  JsonDocument doc;
-  doc["action"] = "timer_off_in";
-  doc["entity_id"] = entityId;
-  doc["minutes"] = minutes;
-  publishJson(base + "/cmd", doc, false);
-}
-
-void haPublishTimerAt(const char *entityId, const char *time) {
-  if (!mqtt.connected()) return;
-  JsonDocument doc;
-  doc["action"] = "timer_off_at";
-  doc["entity_id"] = entityId;
-  doc["time"] = time;
-  publishJson(base + "/cmd", doc, false);
+void haClearNotify() {
+  if (mqtt.connected()) mqtt.publish((base + "/notify").c_str(), (const uint8_t *)"", 0, true);
 }
 
 void haPublishConfig() {
   if (!mqtt.connected()) return;
   String cfg = devicesConfigJson();
   mqtt.publish((base + "/config").c_str(), cfg.c_str(), true);
-  Serial.printf("Config gepubliceerd: %s\n", cfg.c_str());
 }
 
 void haLoop() {
   if (!settingsHasMqtt() || !wlanConnected()) return;
-
   if (mqtt.connected()) {
     mqtt.loop();
-    if (discoveryPending) {
-      discoveryPending = false;
-      delay(500);
-      publishDiscovery();
-      haPublishState();
-    }
-    // Status bijwerken in RTC-cache
-    sleepSaveHa(haStatusText().c_str(), true);
     return;
   }
-
   uint32_t now = millis();
   if (lastTry != 0 && now - lastTry < retryMs) return;
-  lastTry = now;
-  if (tryConnect()) {
-    retryMs = 5000;
-  } else {
-    retryMs = min<uint32_t>(retryMs * 2, 60000);   // steeds iets langer wachten, max 1 min
-    sleepSaveHa(haStatusText().c_str(), false);
-  }
+  if (tryConnect()) retryMs = 2000;
+  else retryMs = min<uint32_t>(retryMs * 2, 60000);   // steeds iets langer wachten, max 1 min
+  lastTry = millis();
 }
