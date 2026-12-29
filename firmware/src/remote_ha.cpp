@@ -20,6 +20,7 @@ static String availTopic;      // wifiremote/<id>/status
 static uint32_t lastTry = 0;
 static uint32_t retryMs = 2000;
 static int lastRc = 0;
+RTC_DATA_ATTR static bool haDown = false;   // vorige poging mislukt
 
 static const char *DISCOVERY = "homeassistant";
 
@@ -174,12 +175,12 @@ static void onMessage(char *topic, uint8_t *payload, unsigned int len) {
   if (sub == "/devices") devicesParseStates(msg);
   else if (sub == "/ack") actAck(msg);
   else if (sub == "/config/set") {
-    if (devicesApplyConfig(msg)) {
+    if (devicesApplyConfig(msg, true)) {
       actReset();
       uiDevicesChanged();
       uiToast("Lampen bijgewerkt");
       haPublishConfig();
-    }
+    } else uiToast("Lijst past niet (max 24)");
     sleepResetIdle();
   }
   else if (sub == "/info/energy")  energyParse(msg);
@@ -235,7 +236,7 @@ static bool tryConnect() {
 void haBegin() {
   base = "wifiremote/" + deviceId();
   availTopic = base + "/status";
-  mqtt.setBufferSize(2048);   // discovery en lampstanden zijn groter dan de standaard 256 bytes
+  mqtt.setBufferSize(4096);   // discovery en lampstanden zijn groter dan de standaard 256 bytes
   mqtt.setKeepAlive(30);
   mqtt.setSocketTimeout(3);
   mqtt.setCallback(onMessage);
@@ -257,14 +258,18 @@ void haPublishConfig() {
 }
 
 void haLoop() {
-  if (!settingsHasMqtt() || !wlanConnected()) return;
+  if (!settingsHasMqtt() || !wlanHome()) return;
   if (mqtt.connected()) {
     mqtt.loop();
     return;
   }
   uint32_t now = millis();
   if (lastTry != 0 && now - lastTry < retryMs) return;
-  if (tryConnect()) retryMs = 2000;
+  // Verbinden kan een paar seconden blokkeren. Lukte het de vorige keer niet, wacht dan tot
+  // er even geen knop is gebruikt, zodat de Shelly's gewoon vlot blijven werken.
+  if (haDown && sleepIdleMs() < 1500) return;
+  haDown = !tryConnect();
+  if (!haDown) retryMs = 2000;
   else retryMs = min<uint32_t>(retryMs * 2, 60000);   // steeds iets langer wachten, max 1 min
   lastTry = millis();
 }

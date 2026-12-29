@@ -1,25 +1,27 @@
 #include "remote_devices.h"
+#include "remote_shelly.h"
 #include <Preferences.h>
 #include <ArduinoJson.h>
 
 DeviceInfo devices[MAX_DEVICES];
 uint8_t    deviceCount = 0;
+bool       devicesDirty = false;
 int8_t     favorites[MAX_FAVORITES] = {-1, -1, -1, -1};
 InfoEnergy  infoEnergy;
 InfoClimate infoClimate;
 InfoMedia   infoMedia;
 InfoNotify  infoNotify;
-bool        statesFresh = false;
 
 // Laatst bekende standen, zodat het scherm na het wakker worden meteen klopt.
 struct RtcStates {
   uint32_t magic;
-  uint8_t count, on, known, dimmable, features;
+  uint8_t count, features;
+  uint32_t on, known, dimmable;
   uint8_t bright[MAX_DEVICES];
   uint32_t timerAt[MAX_DEVICES];
 };
 RTC_DATA_ATTR static RtcStates rtcStates;
-static const uint32_t STATES_MAGIC = 0x57A7E501;
+static const uint32_t STATES_MAGIC = 0x57A7EA01;
 
 // NVS-namespace apart van de wifi/mqtt-instellingen
 static Preferences dp;
@@ -47,7 +49,10 @@ void devicesLoadNvs() {
     snprintf(k, sizeof(k), "n%u", i);
     String nm = dp.getString(k, "");
     strlcpy(devices[i].name, nm.c_str(), sizeof(devices[i].name));
-
+    snprintf(k, sizeof(k), "r%u", i);
+    devices[i].route = dp.getUChar(k, ROUTE_AUTO);
+    snprintf(k, sizeof(k), "g%u", i);
+    devices[i].group = dp.getUChar(k, devicesGroupFor(devices[i].entityId));
   }
 
   for (uint8_t i = 0; i < MAX_FAVORITES; i++) {
@@ -70,6 +75,12 @@ void devicesSaveNvs() {
     snprintf(k, sizeof(k), "n%u", i);
     if (i < deviceCount) dp.putString(k, devices[i].name);
     else                 dp.remove(k);
+    snprintf(k, sizeof(k), "r%u", i);
+    if (i < deviceCount) dp.putUChar(k, devices[i].route);
+    else                 dp.remove(k);
+    snprintf(k, sizeof(k), "g%u", i);
+    if (i < deviceCount) dp.putUChar(k, devices[i].group);
+    else                 dp.remove(k);
   }
   for (uint8_t i = 0; i < MAX_FAVORITES; i++) {
     char k[8];
@@ -84,9 +95,9 @@ void devicesSaveRtc() {
   rtcStates.magic = STATES_MAGIC;
   rtcStates.count = deviceCount;
   for (uint8_t i = 0; i < deviceCount; i++) {
-    rtcStates.on |= devices[i].on << i;
-    rtcStates.known |= devices[i].known << i;
-    rtcStates.dimmable |= devices[i].dimmable << i;
+    rtcStates.on |= (uint32_t)devices[i].on << i;
+    rtcStates.known |= (uint32_t)devices[i].known << i;
+    rtcStates.dimmable |= (uint32_t)devices[i].dimmable << i;
     rtcStates.bright[i] = devices[i].bright;
     rtcStates.timerAt[i] = devices[i].timerAt;
   }
@@ -120,28 +131,75 @@ static void copyText(char *dst, const char *src, size_t size) {
   dst[n] = '\0';
 }
 
+bool devicesIsShelly(const char *id) {
+  return strlen(id) == 26 && !strncmp(id, "shelly/", 7) && strspn(id + 7, "0123456789abcdef") == 12 &&
+         (!strncmp(id + 19, "/light", 6) || !strncmp(id + 19, "/relay", 6)) && id[25] >= '0' && id[25] <= '9';
+}
+
+Kind devicesKind(const char *id) {
+  if (!strncmp(id, "light.", 6) || !strncmp(id, "switch.", 7)) return Kind::Ha;
+  if (devicesIsShelly(id)) return Kind::Shelly;
+  size_t n = strlen(id);
+  if (!strncmp(id, "matter/", 7) && n == 8 && id[7] >= '1' && id[7] <= '4') return Kind::Matter;
+  if (!strncmp(id, "vexon/", 6) && n >= 9 && n < sizeof(DeviceInfo::entityId) && id[n - 2] == '/' && id[n - 1] >= '0' && id[n - 1] <= '9' &&
+      strspn(id + 6, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == n - 8) return Kind::Vexon;
+  return Kind::None;
+}
+
+// Schakelaars en stekkers zijn meestal apparaten; op de webpagina is het per stuk te kiezen.
+uint8_t devicesGroupFor(const char *id) {
+  return !strncmp(id, "switch.", 7) || (devicesIsShelly(id) && id[20] == 'r') ? GROUP_DEVICE : GROUP_LAMP;
+}
+
+void devicesReport(DeviceInfo &d, bool known, bool on, bool dimmable, int bright, uint32_t timerAt) {
+  d.known = known;
+  d.fresh = true;
+  d.reportAt = millis();
+  d.reported = on;
+  d.hasReport = d.wantUntil && on != d.on;
+  if (!d.hasReport) d.on = on;
+  devicesDirty = true;
+  d.dimmable = dimmable;
+  d.timerAt = timerAt;
+  // Tijdens het dimmen niet terugspringen naar een oudere waarde.
+  if (bright > 0 && (int32_t)(millis() - d.localUntil) >= 0) d.bright = min(bright, 100);
+}
+
 bool devicesParseStates(const char *json) {
   JsonDocument doc;
   if (deserializeJson(doc, json) || !doc.is<JsonArray>()) return false;
-  uint32_t now = millis();
   for (JsonObject o : doc.as<JsonArray>()) {
     const char *eid = o["entity_id"] | "";
     for (uint8_t i = 0; i < deviceCount; i++) {
       DeviceInfo &d = devices[i];
       if (strcmp(d.entityId, eid) != 0) continue;
       const char *st = o["state"] | "";
-      d.known = !strcmp(st, "on") || !strcmp(st, "off");
-      d.on = !strcmp(st, "on");
-      d.dimmable = o["dimmable"] | false;
-      d.timerAt = o["timer"] | 0u;
-      // Tijdens het dimmen niet terugspringen naar een oudere waarde.
-      if ((int32_t)(now - d.localUntil) >= 0 && o["brightness"].is<int>())
-        d.bright = constrain(o["brightness"].as<int>(), 1, 100);
+      bool on = !strcmp(st, "on");
+      devicesReport(d, on || !strcmp(st, "off"), on, o["dimmable"] | false, o["brightness"] | 0, o["timer"] | 0u);
       break;
     }
   }
-  statesFresh = true;
+  for (uint8_t i = 0; i < deviceCount; i++)
+    if (devicesKind(devices[i].entityId) == Kind::Ha) devices[i].fresh = true;
   return true;
+}
+
+void devicesSetOn(uint8_t i, bool on, bool sure) {
+  devices[i].on = on;
+  devices[i].hasReport = false;
+  devices[i].wantUntil = sure ? 0 : max<uint32_t>(1, millis() + 3000);
+  devicesDirty = true;
+}
+
+void devicesTick() {
+  for (uint8_t i = 0; i < deviceCount; i++) {
+    DeviceInfo &d = devices[i];
+    if (!d.wantUntil || (int32_t)(millis() - d.wantUntil) < 0) continue;
+    d.wantUntil = 0;
+    if (d.hasReport) d.on = d.reported;
+    devicesDirty = true;
+    d.hasReport = false;
+  }
 }
 
 void energyParse(const char *json) {
@@ -188,18 +246,23 @@ void notifyParse(const char *json) {
 String devicesConfigJson() {
   JsonDocument doc;
   JsonArray arr = doc["entities"].to<JsonArray>();
-  for (uint8_t i = 0; i < deviceCount; i++)
-    arr.add(devices[i].entityId);
   JsonArray names = doc["names"].to<JsonArray>();
-  for (uint8_t i = 0; i < deviceCount; i++) names.add(devices[i].name);
   JsonArray fav = doc["favorites"].to<JsonArray>();
-  for (uint8_t i = 0; i < MAX_FAVORITES; i++) fav.add(favorites[i]);
+  int8_t place[MAX_DEVICES], n = 0;
+  for (uint8_t i = 0; i < deviceCount; i++) {
+    place[i] = -1;
+    if (devicesKind(devices[i].entityId) != Kind::Ha) continue;
+    place[i] = n++;
+    arr.add(devices[i].entityId);
+    names.add(devices[i].name);
+  }
+  for (uint8_t i = 0; i < MAX_FAVORITES; i++) fav.add(favorites[i] < 0 ? -1 : place[favorites[i]]);
   String out;
   serializeJson(doc, out);
   return out;
 }
 
-bool devicesApplyConfig(const char *json) {
+bool devicesApplyConfig(const char *json, bool fromHa) {
   JsonDocument doc;
   if (deserializeJson(doc, json)) return false;
   JsonArray entities = doc["entities"].as<JsonArray>();
@@ -208,17 +271,29 @@ bool devicesApplyConfig(const char *json) {
   if (entities.isNull() || names.isNull() || fav.isNull() ||
       entities.size() > MAX_DEVICES || names.size() != entities.size() ||
       fav.size() != MAX_FAVORITES) return false;
-  DeviceInfo next[MAX_DEVICES] = {};
+  static DeviceInfo next[MAX_DEVICES];
+  memset(next, 0, sizeof(next));
   int8_t nextFav[MAX_FAVORITES];
-  uint8_t count = 0;
+  uint8_t count = 0, ha = 0;
+  bool keepGroup[MAX_DEVICES] = {};          // geen keuze meegestuurd (Home Assistant): laten zoals het was
   for (JsonVariant value : entities) {
     const char *id = value.as<const char *>();
     const char *name = names[count].as<const char *>();
+    if (!id || !name || strlen(id) >= sizeof(next[0].entityId)) return false;
     // Alleen lampen en schakelaars; nooit sloten, alarmen of automatiseringen.
-    if (!id || (strncmp(id, "light.", 6) && strncmp(id, "switch.", 7)) || strlen(id) >= sizeof(next[0].entityId) || !name) return false;
+    Kind kind = devicesKind(id);
+    if (kind == Kind::None || (fromHa && kind != Kind::Ha)) return false;
+    if (kind == Kind::Ha && ++ha > MAX_HA_DEVICES) return false;
+    if (kind == Kind::Shelly && !shellyKnown(id)) return false;
     for (uint8_t i = 0; i < count; i++) if (!strcmp(next[i].entityId, id)) return false;
     strlcpy(next[count].entityId, id, sizeof(next[count].entityId));
     copyText(next[count].name, name, sizeof(next[count].name));
+    int route = doc["routes"][count] | 0;
+    next[count].route = route >= ROUTE_AUTO && route <= ROUTE_BLE ? route : ROUTE_AUTO;
+    int group = doc["groups"][count] | -1;
+    bool chosen = group == GROUP_LAMP || group == GROUP_DEVICE;
+    next[count].group = chosen ? group : devicesGroupFor(id);
+    keepGroup[count] = !chosen;
     count++;
   }
   for (uint8_t i = 0; i < MAX_FAVORITES; i++) {
@@ -226,13 +301,24 @@ bool devicesApplyConfig(const char *json) {
     if (v < -1 || v >= count) return false;
     nextFav[i] = v;
   }
+  // Home Assistant kent alleen zijn eigen lampen: de rest houdt zijn plek en sneltoets.
+  if (fromHa)
+    for (uint8_t j = 0; j < deviceCount; j++) {
+      if (devicesKind(devices[j].entityId) == Kind::Ha) continue;
+      if (count >= MAX_DEVICES) return false;
+      for (uint8_t f = 0; f < MAX_FAVORITES; f++) if (favorites[f] == j && nextFav[f] < 0) nextFav[f] = count;
+      next[count++] = devices[j];
+    }
   // Standen van lampen die blijven, meenemen.
   for (uint8_t i = 0; i < count; i++)
     for (uint8_t j = 0; j < deviceCount; j++)
       if (!strcmp(next[i].entityId, devices[j].entityId)) {
         char name[sizeof(next[i].name)];
         memcpy(name, next[i].name, sizeof(name));
+        uint8_t route = next[i].route, group = keepGroup[i] ? devices[j].group : next[i].group;
         next[i] = devices[j];
+        next[i].route = route;
+        next[i].group = group;
         memcpy(next[i].name, name, sizeof(name));
       }
   memcpy(devices, next, sizeof(devices));

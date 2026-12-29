@@ -20,6 +20,13 @@ static const gpio_num_t COL_GPIOS[] = {GPIO_NUM_3, GPIO_NUM_2, GPIO_NUM_1};
 static uint32_t lastActivity = 0;
 RTC_DATA_ATTR static bool retryPending = false;
 RTC_DATA_ATTR static uint32_t retrySeconds = 5;
+RTC_DATA_ATTR static uint32_t sleptSeconds = 0;
+
+// Zo vaak kijkt hij in slaap heel even of hij aan de lader is gelegd.
+static const uint32_t CHARGE_CHECK_S = 30;
+
+bool sleepReportDue() { return sleptSeconds >= 6UL * 3600; }
+void sleepReported() { sleptSeconds = 0; }
 
 bool sleepRetryPending() { return retryPending; }
 
@@ -69,8 +76,10 @@ void sleepEnter() {
   Serial.println("Ga slapen...");
   hwKeysStop();
   // Schakel de radio uit voordat de pinnen voor slaap worden ingesteld.
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
 
   // Een ingedrukte knop mag het apparaat niet meteen weer wekken.
   // Zet alle rijen laag en controleer welke kolommen nog laag zijn.
@@ -127,12 +136,12 @@ void sleepEnter() {
     }
   }
 
-  // Controleer een vastgehouden knop na 5 s opnieuw. Anders na 6 uur accu melden.
   // Blijft de knop ingedrukt (bv. onder een kussen), dan steeds langer wachten: 5 s tot 10 min.
   if (!retryPending) retrySeconds = 5;
-  uint64_t sleepUs = retryPending ? retrySeconds * 1000000ULL : 6ULL * 3600 * 1000000;
+  uint32_t seconds = retryPending ? retrySeconds : CHARGE_CHECK_S;
+  sleptSeconds += seconds;
   if (retryPending) retrySeconds = min<uint32_t>(retrySeconds * 2, 600);
-  esp_sleep_enable_timer_wakeup(sleepUs);
+  esp_sleep_enable_timer_wakeup(seconds * 1000000ULL);
 
   delay(10);
   esp_deep_sleep_start();

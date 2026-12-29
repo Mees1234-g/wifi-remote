@@ -14,7 +14,9 @@ CONFIG = {"entities": ["light.kamer", "switch.tuin"], "names": ["Kamer", "Tuin"]
 
 
 @pytest.fixture(autouse=True)
-def _custom(enable_custom_integrations):
+def _custom(enable_custom_integrations, monkeypatch):
+    monkeypatch.setattr("custom_components.wifi_remote.CONFIRM_SECONDS", 0.05)
+    monkeypatch.setattr("custom_components.wifi_remote.UPDATE_SECONDS", 0.05)
     yield
 
 
@@ -56,7 +58,33 @@ async def test_switch_is_confirmed(hass, remote, mqtt_mock):
     calls = async_mock_service(hass, "homeassistant", "turn_off")
     await cmd(hass, action="turn_off", entity_id="light.kamer")
     assert calls[0].data["entity_id"] in ("light.kamer", ["light.kamer"])
-    assert last(mqtt_mock, "ack")["ok"] is True
+    # De lamp zelf meldt niets: dat moet de afstandsbediening eerlijk te horen krijgen.
+    assert last(mqtt_mock, "ack") == {"id": 7, "ok": True, "confirmed": False, "state": "on"}
+
+
+async def test_real_state_is_awaited(hass, remote, mqtt_mock):
+    """The new state arrives later than the service call returns."""
+    async def slow(call):
+        hass.loop.call_later(0.02, hass.states.async_set, "switch.tuin", "on")
+
+    hass.services.async_register("homeassistant", "toggle", slow)
+    await cmd(hass, action="toggle", entity_id="switch.tuin")
+    for _ in range(10):
+        await __import__("asyncio").sleep(0.01)
+    await hass.async_block_till_done()
+    assert last(mqtt_mock, "ack") == {"id": 7, "ok": True, "confirmed": True, "state": "on"}
+
+
+async def test_silent_device_is_asked(hass, remote, mqtt_mock):
+    """Polled devices report nothing until Home Assistant asks for it."""
+    async_mock_service(hass, "homeassistant", "turn_on")
+
+    async def update(call):
+        hass.states.async_set("switch.tuin", "on")
+
+    hass.services.async_register("homeassistant", "update_entity", update)
+    await cmd(hass, action="turn_on", entity_id="switch.tuin")
+    assert last(mqtt_mock, "ack") == {"id": 7, "ok": True, "confirmed": True, "state": "on"}
 
 
 @pytest.mark.parametrize("entity", ["lock.voordeur", "automation.alarm", "light.anders"])
@@ -67,13 +95,13 @@ async def test_other_entities_are_refused(hass, remote, mqtt_mock, entity):
     hass.states.async_set(entity, "on")
     await cmd(hass, action="toggle", entity_id=entity)
     assert not calls
-    assert last(mqtt_mock, "ack") == {"id": 7, "ok": False}
+    assert last(mqtt_mock, "ack") == {"id": 7, "ok": False, "why": "Niet gekozen in HA"}
 
 
 async def test_unavailable_and_bad_input(hass, remote, mqtt_mock):
     hass.states.async_set("light.kamer", "unavailable")
     await cmd(hass, action="toggle", entity_id="light.kamer")
-    assert last(mqtt_mock, "ack")["ok"] is False
+    assert last(mqtt_mock, "ack") == {"id": 7, "ok": False, "why": "Niet bereikbaar in HA"}
     for bad in ({"action": "timer_off_at", "time": "25:99"}, {"action": "timer_off_in", "minutes": 9999},
                 {"action": "timer_off_in"}, {"action": "onzin"}):
         await cmd(hass, entity_id="switch.tuin", **bad)
@@ -120,15 +148,20 @@ async def test_change_elsewhere_is_shown(hass, remote, mqtt_mock):
     assert last(mqtt_mock, "devices")[1]["state"] == "on"
 
 
-async def test_options_keep_own_names(hass, remote, mqtt_mock):
+async def test_options_and_names(hass, remote, mqtt_mock):
     hass.states.async_set("light.gang", "off", {"friendly_name": "Ganglamp boven"})
     flow = await hass.config_entries.options.async_init(remote.entry.entry_id)
+    step = await hass.config_entries.options.async_configure(
+        flow["flow_id"], {"devices": ["light.kamer", "light.gang"], "f1": "light.gang"})
+    assert step["step_id"] == "names"
+    shown = {str(k): k.description["suggested_value"] for k in step["data_schema"].schema}
+    assert shown == {"light.kamer": "Kamer", "light.gang": "Ganglamp boven"}      # eigen naam blijft staan
     task = hass.async_create_task(hass.config_entries.options.async_configure(
-        flow["flow_id"], {"devices": ["light.kamer", "light.gang"], "f1": "light.gang"}))
+        flow["flow_id"], {"light.kamer": "Zithoek één met lange naam é", "light.gang": ""}))
     for _ in range(20):
         await __import__("asyncio").sleep(0)
     sent = last(mqtt_mock, "config/set")
-    assert sent == {"entities": ["light.kamer", "light.gang"], "names": ["Kamer", "Ganglamp boven"],
+    assert sent == {"entities": ["light.kamer", "light.gang"], "names": ["Zithoek één met lange", "Ganglamp boven"],
                     "favorites": [1, -1, -1, -1]}
     async_fire_mqtt_message(hass, f"{BASE}/config", json.dumps(sent))
     assert (await task)["type"] == "create_entry"

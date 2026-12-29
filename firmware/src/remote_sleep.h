@@ -26,6 +26,8 @@ void     sleepForgetWifi();        // cache wissen: volgende keer alle access po
 bool     sleepHasCache();          // is de RTC-cache geldig?
 bool     sleepIsWakeFromSleep();   // gewekt door een knop?
 bool     sleepRetryPending();
+bool     sleepReportDue();         // 6 uur geslapen: accu melden
+void     sleepReported();
 void     sleepEnter();             // ga slapen (keert niet terug)
 uint32_t sleepIdleMs();            // hoe lang geen activiteit
 void     sleepResetIdle();         // idle-timer resetten (na knopdruk of activiteit)

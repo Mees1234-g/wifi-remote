@@ -6,4 +6,5 @@ void clockEarly();     // tijdzone zetten, zodat de klok meteen na het wakker wo
 void clockBegin();     // NTP starten (na het starten van wifi)
 bool clockValid();     // is de tijd bekend?
 uint32_t clockEpoch(); // seconden sinds 1970, 0 = onbekend
+uint32_t clockNext(uint16_t minuteOfDay);   // eerstvolgende keer dat het zo laat is, 0 = klok onbekend
 int clockMinutes();    // minuten sinds middernacht, -1 = onbekend

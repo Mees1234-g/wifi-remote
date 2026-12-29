@@ -1,12 +1,18 @@
 #include "remote_web.h"
 #include "remote_page.h"
 #include "remote_settings.h"
+#include "remote_shelly.h"
 #include "remote_state.h"
 #include "remote_version.h"
 #include "remote_wlan.h"
 #include "remote_ha.h"
+#include "remote_ble.h"
+#include "remote_matter.h"
+#include "remote_options.h"
+#include "remote_vexon.h"
 #include "remote_hw.h"
 #include "remote_devices.h"
+#include "remote_power.h"
 #include "remote_actions.h"
 #include "remote_sleep.h"
 #include "remote_ui.h"
@@ -80,6 +86,7 @@ static void handleStatus() {
   JsonObject b = doc["battery"].to<JsonObject>();
   b["v"] = rt.vbat;
   b["pct"] = rt.batPct;
+  b["charging"] = rt.charging;
   doc["lastKey"] = rt.lastKey;
   doc["uptime"] = millis() / 1000;
   sendJson(doc);
@@ -167,10 +174,28 @@ static void handleSave() {
   restartAt = millis() + 1000;
 }
 
+// Accu ijken: de met een multimeter gemeten spanning.
+static void handleBattery() {
+  if (!allowedPost()) return;
+  String v = server.arg("v");
+  v.replace(',', '.');
+  if (!powerSetMeasuredVolts(rt.vbat, v.toFloat())) {
+    server.send(400, "text/plain", "Die spanning wijkt te veel af. Meet op de accudraden en vul bijvoorbeeld 4,12 in.");
+    return;
+  }
+  rt.vbat = 0;                    // meteen opnieuw meten in plaats van langzaam meelopen
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
 static void handleReset() {
   if (!allowedPost()) return;
   settingsClear();
   devicesClearNvs();
+  shellyClear();
+  vexonClear();
+  bleClear();
+  matterForget();
+  optionsClear();
   Serial.println("Fabrieksinstellingen, herstarten...");
   server.send(200, "application/json", "{\"ok\":true}");
   restartAt = millis() + 1000;
@@ -186,6 +211,8 @@ static void handleEntitiesGet() {
     JsonObject o = arr.add<JsonObject>();
     o["id"] = devices[i].entityId;
     o["name"] = devices[i].name;
+    o["route"] = devices[i].route;
+    o["group"] = devices[i].group;
   }
   JsonArray fav = doc["favorites"].to<JsonArray>();
   for (uint8_t i = 0; i < MAX_FAVORITES; i++) fav.add(favorites[i]);
@@ -194,10 +221,11 @@ static void handleEntitiesGet() {
 
 static void handleEntitiesSave() {
   if (!allowedPost()) return;
-  if (!devicesApplyConfig(server.arg("plain").c_str())) {
-    server.send(400, "text/plain", "Controleer de lijst: alleen light. en switch., geen dubbele, maximaal 8.");
+  if (!devicesApplyConfig(server.arg("plain").c_str(), false)) {
+    server.send(400, "text/plain", "Controleer de lijst: geen dubbele, maximaal 24, waarvan 16 via Home Assistant.");
     return;
   }
+  shellyPrune();
   actReset();
   uiDevicesChanged();
   haPublishConfig();
@@ -205,6 +233,89 @@ static void handleEntitiesSave() {
   r["ok"] = true;
   r["count"] = deviceCount;
   sendJson(r);
+}
+
+// ── Shelly's zoeken en uitlezen ──
+
+static void handleShellyGet() {
+  if (!allowed()) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", shellyJson());
+}
+
+static void handleShellyFind() {
+  if (!allowedPost()) return;
+  shellyFind();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleShellyProbe() {
+  if (!allowedPost()) return;
+  if (!shellyProbe(server.arg("ip").c_str(), server.arg("pass").c_str())) {
+    server.send(400, "text/plain", wlanConnected() ? "Vul een IP-adres in, bijvoorbeeld 192.168.1.50." : "Geen wifi: verbind hem eerst met je thuisnetwerk.");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void sendText(const String &json) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
+}
+static void answer(bool ok, const char *why) {
+  if (ok) server.send(200, "application/json", "{\"ok\":true}");
+  else server.send(400, "text/plain", why);
+}
+
+static void handleShellyBle() {
+  if (!allowedPost()) return;
+  answer(shellySetBle(server.arg("mac").c_str(), server.arg("on") == "1"), "Dat kan nu niet. Is hij verbonden met je thuiswifi?");
+}
+static void handleShellyNet() {
+  if (!allowedPost()) return;
+  answer(shellyPrepareNet(server.arg("mac").c_str()), "Dat kan nu niet. Is hij verbonden met je thuiswifi?");
+}
+
+// ── keuzes ──
+static void handleOptionsGet() { if (allowed()) sendText(optionsJson()); }
+static void handleOptionsSave() {
+  if (!allowedPost()) return;
+  if (!optionsApply(server.arg("plain").c_str())) {
+    answer(false, "Matter en Bluetooth kunnen niet tegelijk aan.");
+    return;
+  }
+  answer(true, "");
+  if (server.arg("restart") == "1") restartAt = millis() + 1000;    // verbindingen starten bij het opstarten
+}
+
+// ── VEXON en Matter ──
+static void handleVexonGet() { if (allowed()) sendText(vexonJson()); }
+static void handleVexonFind() {
+  if (!allowedPost()) return;
+  String host = server.arg("host");
+  host.trim();
+  answer(vexonFind(host.c_str()), "Vul een adres in, bijvoorbeeld 192.168.1.20. De afstandsbediening moet op je thuiswifi zitten.");
+}
+static void handleVexonPair() {
+  if (!allowedPost()) return;
+  answer(vexonPair(server.arg("code").c_str()), "Controleer eerst het adres.");
+}
+static void handleVexonList() {
+  if (!allowedPost()) return;
+  vexonList();
+  answer(vexonPaired(), "Nog niet gekoppeld.");
+}
+static void handleVexonForget() {
+  if (!allowedPost()) return;
+  vexonClear();
+  answer(true, "");
+}
+static void handleMatterGet() { if (allowed()) sendText(matterJson()); }
+static void handleMatterForget() {
+  if (!allowedPost()) return;
+  matterForget();
+  answer(true, "");
+  restartAt = millis() + 1500;
 }
 
 // Captive portal: in het setup-netwerk stuurt elke onbekende pagina je naar de instellingen,
@@ -228,9 +339,24 @@ void webBegin() {
   server.on("/api/config", HTTP_GET, handleConfig);
   server.on("/api/scan", HTTP_GET, handleScan);
   server.on("/api/save", HTTP_POST, handleSave);
+  server.on("/api/battery", HTTP_POST, handleBattery);
   server.on("/api/reset", HTTP_POST, handleReset);
   server.on("/api/entities", HTTP_GET, handleEntitiesGet);
   server.on("/api/entities", HTTP_POST, handleEntitiesSave);
+  server.on("/api/shelly", HTTP_GET, handleShellyGet);
+  server.on("/api/shelly/find", HTTP_POST, handleShellyFind);
+  server.on("/api/shelly/probe", HTTP_POST, handleShellyProbe);
+  server.on("/api/shelly/ble", HTTP_POST, handleShellyBle);
+  server.on("/api/shelly/net", HTTP_POST, handleShellyNet);
+  server.on("/api/options", HTTP_GET, handleOptionsGet);
+  server.on("/api/options", HTTP_POST, handleOptionsSave);
+  server.on("/api/vexon", HTTP_GET, handleVexonGet);
+  server.on("/api/vexon/find", HTTP_POST, handleVexonFind);
+  server.on("/api/vexon/pair", HTTP_POST, handleVexonPair);
+  server.on("/api/vexon/list", HTTP_POST, handleVexonList);
+  server.on("/api/vexon/forget", HTTP_POST, handleVexonForget);
+  server.on("/api/matter", HTTP_GET, handleMatterGet);
+  server.on("/api/matter/forget", HTTP_POST, handleMatterForget);
   updater.setup(&server, "/update", "admin", settings.code);   // firmware-update via de browser
   server.collectAllHeaders();                                 // nodig voor X-Remote en Origin
   server.onNotFound(handleNotFound);

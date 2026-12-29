@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 using String = std::string;
 using std::max;
 using std::min;
@@ -15,6 +16,7 @@ using std::isnan;
 #define constrain(v, a, b) ((v) < (a) ? (a) : (v) > (b) ? (b) : (v))
 extern uint32_t fakeMillis;
 inline uint32_t millis() { return fakeMillis; }
+inline void delay(int ms) { usleep(ms * 1000); }
 inline long random(long a, long) { return a; }
 #if !__GLIBC_PREREQ(2, 38)
 inline size_t strlcpy(char *d, const char *s, size_t n) {

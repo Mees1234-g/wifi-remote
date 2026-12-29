@@ -4,6 +4,7 @@
 #include "remote_clock.h"
 #include "remote_devices.h"
 #include "remote_ha.h"
+#include "remote_options.h"
 #include "remote_power.h"
 #include "remote_settings.h"
 #include "remote_state.h"
@@ -11,11 +12,12 @@
 #include "remote_wlan.h"
 #include "qrcodegen.h"
 
-enum Tab : uint8_t { TAB_LAMPS, TAB_MEDIA, TAB_HOUSE, TAB_NOTIFY, TAB_HELP, TAB_COUNT };
+enum Tab : uint8_t { TAB_LAMPS, TAB_DEVICES, TAB_MEDIA, TAB_HOUSE, TAB_NOTIFY, TAB_HELP, TAB_COUNT };
 enum View : uint8_t { VIEW_TABS, VIEW_LAMP, VIEW_SETTINGS };
-enum LampPage : uint8_t { LP_DIM, LP_IN, LP_AT };
+enum LampPage : uint8_t { LP_SWITCH, LP_DIM, LP_IN, LP_AT, LP_MAX };
 
-RTC_DATA_ATTR static uint8_t selected = 0;    // laatst gekozen lamp, ook na het slapen
+RTC_DATA_ATTR static uint8_t chosen[2] = {};  // laatst gekozen lamp en apparaat, ook na het slapen
+static uint8_t selected = 0;                  // plek in devices[]
 RTC_DATA_ATTR static uint8_t hintsShown = 0;
 
 static View view = VIEW_TABS;
@@ -24,14 +26,15 @@ static uint8_t lampItem = 0, setItem = 0, helpTop = 0;
 static uint8_t stepIn = 3;
 static uint16_t timeAt = 23 * 60;
 static bool skipMode = false;
+static uint32_t fullAskedAt = 0, chargeAt = 0;
 static uint32_t tabAt = 0, toastAt = 0, titleAt = 0;
 static char toast[40] = "";
 static bool marquee = false;
 
 static const uint16_t STEPS[] = {5, 10, 15, 30, 45, 60, 90, 120, 180, 240, 360, 480};
 static const uint16_t SLEEPS[] = {15, 30, 60, 120, 300, 600};
-static const char *const TAB_NAMES[] = {"Lampen", "Muziek", "Huis", "Melding", "Uitleg"};
-static const uint8_t SET_ROWS = 5;
+static const char *const TAB_NAMES[] = {"Lampen", "Apparaten", "Muziek", "Huis", "Melding", "Uitleg"};
+static const uint8_t SET_ROWS = 7;
 
 // ── tekenhulp ────────────────────────────────────────────
 #define F_BOLD u8g2_font_helvB08_tf
@@ -77,6 +80,7 @@ static void textFit(const uint8_t *font, int x, int y, const char *s, int maxW) 
 
 // 7x7 pictogrammen, één byte per regel
 static const uint8_t IC_LAMP[] = {28, 34, 34, 34, 28, 28, 8};
+static const uint8_t IC_PLUG[] = {34, 34, 127, 127, 62, 28, 8};
 static const uint8_t IC_NOTE[] = {12, 10, 10, 8, 56, 120, 48};
 static const uint8_t IC_HOUSE[] = {8, 20, 34, 65, 34, 42, 62};
 static const uint8_t IC_BELL[] = {8, 28, 62, 62, 62, 127, 8};
@@ -84,12 +88,28 @@ static const uint8_t IC_HELP[] = {28, 34, 2, 12, 8, 0, 8};
 static const uint8_t IC_CLOCK[] = {28, 42, 73, 77, 65, 34, 28};
 static const uint8_t IC_SPEAKER[] = {4, 12, 60, 60, 60, 12, 4};
 static const uint8_t IC_CROSS[] = {65, 34, 20, 8, 20, 34, 65};
-static const uint8_t *const TAB_ICONS[] = {IC_LAMP, IC_NOTE, IC_HOUSE, IC_BELL, IC_HELP};
+static const uint8_t IC_BOLT[] = {4, 8, 24, 62, 12, 8, 16};
+static const uint8_t *const TAB_ICONS[] = {IC_LAMP, IC_PLUG, IC_NOTE, IC_HOUSE, IC_BELL, IC_HELP};
 
 static void icon(const uint8_t *ic, int x, int y) {
   for (int j = 0; j < 7; j++)
     for (int i = 0; i < 7; i++)
       if (ic[j] >> (6 - i) & 1) u8g2_DrawPixel(g, x + i, y + j);
+}
+// Wifi-logo van 9x7 met 1 tot 3 golven; van de ontbrekende golven blijven stippen staan
+static void wifiIcon(int x, int y, uint8_t bars) {
+  u8g2_DrawHLine(g, x + 3, y + 5, 3);
+  u8g2_DrawPixel(g, x + 4, y + 6);
+  u8g2_DrawPixel(g, x + 2, y + 3);
+  u8g2_DrawPixel(g, x + 6, y + 3);
+  if (bars >= 2) u8g2_DrawHLine(g, x + 3, y + 2, 3);
+  if (bars >= 3) {
+    u8g2_DrawHLine(g, x + 2, y - 1, 5);
+    u8g2_DrawPixel(g, x + 1, y);
+    u8g2_DrawPixel(g, x + 7, y);
+  }
+  u8g2_DrawPixel(g, x, y + 1);
+  u8g2_DrawPixel(g, x + 8, y + 1);
 }
 static void arrowH(int x, int y, bool right) {
   for (int i = 0; i < 4; i++) u8g2_DrawVLine(g, right ? x + 3 - i : x + i, y + 3 - i, 2 * i + 1);
@@ -104,17 +124,25 @@ static void header(const char *left, const char *right) {
   textFit(F_BOLD, 4, 10, left, r - 8);
   color(1);
 }
-static void toggle(int x, int y, bool on, bool busy, uint8_t fg) {
+// Vol = de stand is zeker. Open knopje = nog niet bevestigd (net wakker, of via Bluetooth).
+static void toggle(int x, int y, bool on, bool sure, uint8_t fg) {
   color(fg);
-  if (on && !busy) {
+  if (on && sure) {
     u8g2_DrawRBox(g, x, y, 19, 9, 1);
     color(1 - fg);
     u8g2_DrawRBox(g, x + 11, y + 2, 6, 5, 1);
     color(fg);
-  } else {
-    u8g2_DrawRFrame(g, x, y, 19, 9, 1);
-    u8g2_DrawRBox(g, busy ? x + 6 : x + 2, y + 2, busy ? 7 : 6, 5, 1);
+    return;
   }
+  u8g2_DrawRFrame(g, x, y, 19, 9, 1);
+  if (sure) u8g2_DrawRBox(g, x + 2, y + 2, 6, 5, 1);
+  else u8g2_DrawFrame(g, on ? x + 11 : x + 2, y + 2, 6, 5);
+}
+// Onderweg: staat meteen op de nieuwe stand en knippert tot hij bevestigd is.
+static void deviceToggle(uint8_t i, int x, int y, uint8_t fg) {
+  int target = actTarget(i);
+  if (target >= 0) toggle(x, y, target, millis() / 160 % 2, fg);
+  else toggle(x, y, devices[i].on, devices[i].fresh, fg);
 }
 static void bar(int x, int y, int w, int h, int pct) {
   u8g2_DrawFrame(g, x, y, w, h);
@@ -136,13 +164,39 @@ static const char *splitMinutes(char *out, size_t n, int m) {
 
 // ── welke tabbladen zijn er? ─────────────────────────────
 // Alleen tonen wat er echt is: geen muziekspeler gekozen = geen muziektabblad.
+static bool isDevice(uint8_t i) { return devices[i].group == GROUP_DEVICE; }
+static bool anyOf(bool device) {
+  for (uint8_t i = 0; i < deviceCount; i++) if (isDevice(i) == device) return true;
+  return false;
+}
 static bool tabVisible(Tab t) {
   switch (t) {
-    case TAB_MEDIA:  return infoMedia.valid;
-    case TAB_HOUSE:  return infoEnergy.valid || infoClimate.valid;
-    case TAB_NOTIFY: return infoNotify.valid;
+    case TAB_LAMPS:   return anyOf(false) || !anyOf(true);
+    case TAB_DEVICES: return anyOf(true);
+    case TAB_MEDIA:  return infoMedia.valid && options.tabMedia;
+    case TAB_HOUSE:  return options.tabHouse && (infoEnergy.valid || infoClimate.valid);
+    case TAB_NOTIFY: return infoNotify.valid && options.tabNotify;
+    case TAB_HELP:   return options.tabHelp;
     default:         return true;
   }
+}
+static bool onList() { return tab == TAB_LAMPS || tab == TAB_DEVICES; }
+// Kiest op dit tabblad de vorige keuze, of anders de eerste.
+static void pick() {
+  if (!onList()) return;
+  bool device = tab == TAB_DEVICES;
+  selected = chosen[device];
+  if (selected < deviceCount && isDevice(selected) == device) return;
+  selected = 0;
+  for (uint8_t i = 0; i < deviceCount; i++) if (isDevice(i) == device) { selected = i; break; }
+}
+static void move(int dir) {
+  for (int i = selected + dir; dir && i >= 0 && i < deviceCount; i += dir)
+    if (isDevice(i) == (tab == TAB_DEVICES)) {
+      selected = chosen[tab == TAB_DEVICES] = i;
+      titleAt = millis();
+      return;
+    }
 }
 static void goTab(int dir) {
   int t = tab;
@@ -150,14 +204,19 @@ static void goTab(int dir) {
   tab = (Tab)t;
   tabAt = titleAt = millis();
   helpTop = 0;
+  pick();
 }
 
 // ── onderdelen van het scherm ────────────────────────────
 static void drawTop() {
   uint32_t now = millis();
   int x = 0;
+  bool named = tabAt && now - tabAt < 1500;        // net gewisseld: naam van de pagina, anders de klok
+  int count = 0;
+  for (int t = 0; t < TAB_COUNT; t++) count += tabVisible((Tab)t);
+  bool room = count * 13 + 4 < (rt.charging ? 104 : 111) - width(F_BOLD, TAB_NAMES[tab]);
   for (int t = 0; t < TAB_COUNT; t++) {
-    if (!tabVisible((Tab)t)) continue;
+    if (!tabVisible((Tab)t) || (named && !room && t != tab)) continue;   // te vol: even alleen dit tabblad
     if (t == tab) { u8g2_DrawRBox(g, x, 0, 13, 11, 1); color(0); }
     icon(TAB_ICONS[t], x + 3, 2);
     color(1);
@@ -165,54 +224,86 @@ static void drawTop() {
     x += 13;
   }
   // accu; bij bijna leeg knippert hij
-  if (rt.batPct >= 15 || now / 500 % 2) {
+  int right = 111;
+  if (rt.charging) {                               // bliksem, en het vullen loopt op
+    int from = 9 * rt.batPct / 100;
+    u8g2_DrawRFrame(g, 113, 2, 13, 7, 1);
+    u8g2_DrawVLine(g, 126, 4, 3);
+    box(115, 4, max(1, from + (int)(now / 400 % (10 - min(from, 9)))), 3);
+    icon(IC_BOLT, 105, 2);
+    right = 104;
+  } else if (rt.batPct >= 15 || now / 500 % 2) {
     u8g2_DrawRFrame(g, 113, 2, 13, 7, 1);
     u8g2_DrawVLine(g, 126, 4, 3);
     box(115, 4, max(1, 9 * rt.batPct / 100), 3);
   }
-  // net gewisseld: naam van de pagina, anders de klok
-  if (tabAt && now - tabAt < 1500) {
-    textRight(F_BOLD, 111, 9, TAB_NAMES[tab]);
+  if (named) {
+    textRight(F_BOLD, right, 9, TAB_NAMES[tab]);
   } else {
     char buf[8] = "--:--";
     int m = clockMinutes();
     if (m >= 0) snprintf(buf, sizeof(buf), "%02d:%02d", m / 60, m % 60);
-    int left = textRight(F_TEXT, 111, 9, buf);
-    if (!haConnected()) {
-      int sx = left - 12;
-      if (rt.connecting) {
-        int k = now / 200 % 3;
-        for (int i = 0; i < 3; i++) {
-          if (i == k) box(sx - 4 + i * 5, 4, 3, 3);
-          else u8g2_DrawPixel(g, sx - 3 + i * 5, 5);
-        }
-      } else icon(IC_CROSS, sx, 2);
-    }
+    int left = right - width(F_TEXT, buf);
+    if (left - 12 >= x) text(F_TEXT, left, 9, buf);
+    else left = right;                             // te veel tabbladen: dan zonder klok
+    int sx = left - 11;
+    if (rt.linked) wifiIcon(sx, 2, rt.wifiBars);
+    else if (rt.connecting) {
+      int k = now / 200 % 3;
+      for (int i = 0; i < 3; i++) {
+        if (i == k) box(sx + i * 4, 4, 2, 2);
+        else u8g2_DrawPixel(g, sx + i * 4, 5);
+      }
+    } else if (wlanHomeMissing() && options.ble) textRight(F_BOLD, left - 2, 9, "BT");   // geen wifi: Bluetooth
+    else if (rt.wifiBars && now / 700 % 2) wifiIcon(sx, 2, rt.wifiBars);   // wel wifi, geen Home Assistant
+    else icon(IC_CROSS, sx + 1, 2);
   }
   dots(12);
 }
 
-static void drawLamps() {
+// Naam in een lijst. Past hij niet, dan loopt hij bij de gekozen regel langs.
+static void rowName(const uint8_t *font, int y, int top, int h, const char *s, int maxW, bool scroll) {
+  int w = width(font, s);
+  if (w <= maxW || !scroll) { textFit(font, 5, y, s, maxW); return; }
+  marquee = true;
+  uint32_t cycle = (w + 20) * 45 + 1200, t = (millis() - titleAt) % cycle;
+  int off = t < 1200 ? 0 : (t - 1200) / 45;
+  u8g2_SetClipWindow(g, 5, top, 5 + maxW, top + h);
+  text(font, 5 - off, y, s);
+  text(font, 5 - off + w + 20, y, s);
+  u8g2_SetMaxClipWindow(g);
+}
+
+static void drawList() {
   if (!deviceCount) {
     textCenter(F_BOLD, 28, "Nog geen lampen");
-    textCenter(F_TEXT, 42, "Kies ze in Home");
-    textCenter(F_TEXT, 53, "Assistant");
+    textCenter(F_TEXT, 42, "Voeg ze toe op de");
+    textCenter(F_TEXT, 53, "webpagina");
     return;
+  }
+  uint8_t list[MAX_DEVICES];
+  int n = 0, at = 0;
+  for (uint8_t i = 0; i < deviceCount; i++) {
+    if (isDevice(i) != (tab == TAB_DEVICES)) continue;
+    if (i == selected) at = n;
+    list[n++] = i;
   }
   bool big = powerBigText();
   int rows = big ? 2 : 3, rowH = big ? 25 : 17;
-  int start = constrain((int)selected - (big ? 0 : 1), 0, max(0, deviceCount - rows));
-  for (int r = 0; r < rows && start + r < deviceCount; r++) {
-    int i = start + r, y = 14 + r * rowH;
+  int start = constrain(at - (big ? 0 : 1), 0, max(0, n - rows));
+  for (int r = 0; r < rows && start + r < n; r++) {
+    int i = list[start + r], y = 14 + r * rowH;
     const DeviceInfo &d = devices[i];
     uint8_t fg = 1;
     if (i == selected) { color(1); u8g2_DrawRBox(g, 0, y, 124, rowH - 1, 1); fg = 0; }
     color(fg);
     int right = 98, ty = big ? y + 18 : y + 12, sy = big ? y + 8 : y + 4;
-    if (!d.known && statesFresh) {
-      right = textRight(F_TEXT, 120, ty - (big ? 1 : 0), "weg") - 3;   // Home Assistant bereikt deze lamp niet
+    if (devicesKind(d.entityId) == Kind::Matter) {
+      right = textRight(F_TEXT, 120, ty - (big ? 1 : 0), actPending(i) ? "..." : "knop") - 3;
+    } else if (!d.known && d.fresh && actTarget(i) < 0) {
+      right = textRight(F_TEXT, 120, ty - (big ? 1 : 0), "weg") - 3;   // niet bereikbaar
     } else {
-      toggle(101, sy, d.on, actPending(i), fg);
+      deviceToggle(i, 101, sy, fg);
       if (d.timerAt && d.on) { icon(IC_CLOCK, 90, sy + 1); right = 87; }
       else if (d.on && d.dimmable && d.bright && !big) {
         char b[8];
@@ -222,17 +313,21 @@ static void drawLamps() {
     }
     const uint8_t *font = F_BOLD;
     if (big) font = width(F_LIST, lampName(i)) <= right - 5 ? F_LIST : F_LIST2;
-    textFit(font, 5, ty, lampName(i), right - 5);
+    rowName(font, ty, y, rowH - 1, lampName(i), right - 5, i == selected);
     color(1);
   }
-  if (deviceCount > rows) box(126, 14 + selected * 42 / (deviceCount - 1), 2, 8);
+  if (n > rows) box(126, 14 + at * 42 / (n - 1), 2, 8);
 }
 
-static uint8_t lampPages(const DeviceInfo &d, LampPage *out) {
+static uint8_t lampPages(uint8_t dev, LampPage *out) {
+  const DeviceInfo &d = devices[dev];
   uint8_t n = 0;
+  out[n++] = LP_SWITCH;
   if (d.dimmable) out[n++] = LP_DIM;
-  out[n++] = LP_IN;
-  out[n++] = LP_AT;
+  if (options.timers && actCanTimer(dev)) {
+    out[n++] = LP_IN;
+    out[n++] = LP_AT;
+  }
   return n;
 }
 static void hintLR(const char *t) {
@@ -252,12 +347,26 @@ static int minutesLeft(const DeviceInfo &d) {
 
 static void drawLamp() {
   const DeviceInfo &d = devices[selected];
-  LampPage pages[3];
-  uint8_t n = lampPages(d, pages);
+  LampPage pages[LP_MAX];
+  uint8_t n = lampPages(selected, pages);
   if (lampItem >= n) lampItem = n - 1;
-  header(lampName(selected), actPending(selected) ? "..." : d.on ? "aan" : "uit");
-  char v[12];
-  if (pages[lampItem] == LP_DIM) {
+  header(lampName(selected), actPending(selected) ? "..." : pages[lampItem] == LP_SWITCH ? "" : d.on ? "aan" : "uit");
+  char v[16];
+  if (pages[lampItem] == LP_SWITCH) {
+    int target = actTarget(selected);
+    bool on = target >= 0 ? target : d.on;
+    if (devicesKind(d.entityId) == Kind::Matter) {
+      text(F_TEXT, 1, 34, "Matter-knop");
+      textRight(F_TEXT, 117, 62, "OK drukken");
+    } else {
+      bool gone = !d.known && d.fresh && target < 0;
+      text(F_TEXT, 1, 28, gone ? "Niet" : target >= 0 ? "Wordt" : "Staat nu");
+      if (gone) text(F_TEXT, 1, 39, "bereikbaar");
+      else if (target < 0 || millis() / 160 % 2) textRight(F_BIG, 117, 38, on ? "AAN" : "UIT");
+      textRight(F_BOLD, 117, 62, target >= 0 ? "even wachten" : d.on ? "OK = uit" : "OK = aan");
+      if (d.dimmable) hintLR("dim");
+    }
+  } else if (pages[lampItem] == LP_DIM) {
     text(F_TEXT, 1, 28, "Helderheid");
     if (d.bright) snprintf(v, sizeof(v), "%u%%", d.bright);
     else strcpy(v, "--");
@@ -282,9 +391,9 @@ static void drawLamp() {
     hintLR("tijd");
     textRight(F_TEXT, 117, 62, "OK start");
   }
-  for (int i = 0; i < n; i++) {
-    if (i == lampItem) box(123, 26 + i * 9, 5, 5);
-    else u8g2_DrawFrame(g, 124, 27 + i * 9, 3, 3);
+  for (int i = 0; n > 1 && i < n; i++) {
+    if (i == lampItem) box(123, 20 + i * 9, 5, 5);
+    else u8g2_DrawFrame(g, 124, 21 + i * 9, 3, 3);
   }
 }
 
@@ -374,7 +483,7 @@ static void drawNotify() {
 }
 
 static const char *const HELP[][2] = {
-  {"", "lamp kiezen"}, {"OK", "aan of uit"}, {"OK vast", "dimmen, timer"},
+  {"", "lamp kiezen"}, {"OK", "aan of uit"}, {"OK vast", "menu, dimmen"},
   {"", "andere pagina"}, {"F1-F4", "vaste lamp"}, {"F3+F4", "instellingen"}, {"F1+F2", "wifi koppelen"},
 };
 static const uint8_t HELP_ROWS = sizeof(HELP) / sizeof(HELP[0]);
@@ -401,16 +510,22 @@ static void drawSettings() {
     char v[24] = "";
     const char *label = "";
     switch (i) {
-      case 0: {
+      case 0:
+        label = "Accu";
+        if (rt.vbat < 2.5f) strlcpy(v, "geen accu", sizeof(v));
+        else snprintf(v, sizeof(v), rt.charging ? "laadt  %u%%" : "%u%%", rt.batPct);
+        break;
+      case 1: {
         label = "Slaap na";
         uint16_t s = powerTimeoutSeconds();
         snprintf(v, sizeof(v), s < 60 ? "%u sec" : "%u min", s < 60 ? s : s / 60);
         break;
       }
-      case 1: label = "Altijd aan"; toggle(101, y + 4, powerAlwaysOn(), false, fg); break;
-      case 2: label = "Grote letters"; toggle(101, y + 4, powerBigText(), false, fg); break;
-      case 3: label = "IP"; strlcpy(v, wlanConnected() ? wlanIp().c_str() : "geen wifi", sizeof(v)); break;
-      case 4: label = "Webcode"; strlcpy(v, settings.code.c_str(), sizeof(v)); break;
+      case 2: label = "Altijd aan"; toggle(101, y + 4, powerAlwaysOn(), true, fg); break;
+      case 3: label = "Grote letters"; toggle(101, y + 4, powerBigText(), true, fg); break;
+      case 4: label = "IP"; strlcpy(v, wlanConnected() ? wlanIp().c_str() : "geen wifi", sizeof(v)); break;
+      case 5: label = "Accu vol"; number(v, sizeof(v), rt.vbat, 2, " V"); break;
+      case 6: label = "Webcode"; strlcpy(v, settings.code.c_str(), sizeof(v)); break;
     }
     text(F_BOLD, 5, y + 12, label);
     if (v[0]) textRight(F_TEXT, 120, y + 12, v);
@@ -454,11 +569,26 @@ static void drawSetup() {
   if (settings.code.length() > 4) text(F_BOLD, 69, 60, settings.code.c_str() + 4);
 }
 
+static bool chargeShown() { return chargeAt && rt.charging && millis() - chargeAt < 5000; }
+
+static void drawCharging() {
+  textCenter(F_BOLD, 11, "Aan het opladen");
+  u8g2_DrawRFrame(g, 6, 22, 54, 30, 3);
+  u8g2_DrawRFrame(g, 7, 23, 52, 28, 2);
+  box(60, 31, 4, 12);
+  int from = 46 * rt.batPct / 100, room = 46 - from;
+  int fill = max(3, from + (room ? (int)(millis() / 60 % (room + 8)) : 0));
+  box(10, 26, min(fill, 46), 22);
+  char v[8];
+  snprintf(v, sizeof(v), "%u%%", rt.batPct);
+  textRight(F_BIG, 126, 46, v);
+}
+
 // Heeft OK vasthouden hier een functie?
 static bool holdWorks() {
   if (rt.setupMode) return false;
   if (view != VIEW_TABS) return true;
-  return (tab == TAB_LAMPS && deviceCount) || (tab == TAB_MEDIA && infoMedia.active && !skipMode);
+  return (onList() && deviceCount) || (tab == TAB_MEDIA && infoMedia.active && !skipMode);
 }
 
 static void strip() {
@@ -487,7 +617,9 @@ void uiBegin() {
   g = oled ? oled->getU8g2() : nullptr;
   view = VIEW_TABS;
   tab = TAB_LAMPS;
-  if (selected >= deviceCount) selected = 0;
+  if (!tabVisible(tab)) goTab(1);
+  tabAt = 0;
+  pick();
   titleAt = millis();
 }
 
@@ -496,6 +628,8 @@ void uiToast(const char *t) {
   toastAt = millis();
 }
 
+void uiShowCharging() { chargeAt = max<uint32_t>(1, millis()); }
+
 void uiHintMore() {
   if (hintsShown >= 6) return;
   hintsShown++;
@@ -503,7 +637,7 @@ void uiHintMore() {
 }
 
 void uiDevicesChanged() {
-  if (selected >= deviceCount) selected = 0;
+  pick();
   if (view == VIEW_LAMP) view = VIEW_TABS;
 }
 
@@ -514,31 +648,35 @@ void uiToggleSettings() {
 }
 
 bool uiAnimating() {
-  return marquee || rt.connecting || hwKeyHeldMs(KEY_OK) > 150 || (toast[0] && millis() - toastAt < 2200);
+  if (view != VIEW_SETTINGS && onList())           // knipperen zolang er een opdracht loopt
+    for (uint8_t i = 0; i < deviceCount; i++) if (actTarget(i) >= 0) return true;
+  return marquee || chargeShown() || rt.connecting || hwKeyHeldMs(KEY_OK) > 150 || (toast[0] && millis() - toastAt < 2200);
 }
 
 void uiDraw() {
   if (!g) return;
   marquee = false;
-  if (!tabVisible(tab)) tab = TAB_LAMPS;
+  if (!tabVisible(tab)) goTab(1);
   if (view == VIEW_LAMP && selected >= deviceCount) view = VIEW_TABS;
   u8g2_ClearBuffer(g);
   u8g2_SetFontMode(g, 1);
   color(1);
   if (rt.setupMode) drawSetup();
+  else if (chargeShown()) drawCharging();
   else if (view == VIEW_SETTINGS) drawSettings();
   else if (view == VIEW_LAMP) drawLamp();
   else {
     drawTop();
     switch (tab) {
-      case TAB_LAMPS:  drawLamps(); break;
+      case TAB_LAMPS:
+      case TAB_DEVICES: drawList(); break;
       case TAB_MEDIA:  drawMedia(); break;
       case TAB_HOUSE:  drawHouse(); break;
       case TAB_NOTIFY: drawNotify(); break;
       default:         drawHelp(); break;
     }
   }
-  if (!rt.setupMode) drawOverlay();
+  if (!rt.setupMode && !chargeShown()) drawOverlay();
   u8g2_SendBuffer(g);
 }
 
@@ -557,23 +695,41 @@ static void keySettings(int ud, int lr, bool ok, bool okLong) {
   if (okLong) { view = VIEW_TABS; return; }
   setItem = constrain((int)setItem + ud, 0, SET_ROWS - 1);
   if (!lr && !ok) return;
-  if (setItem == 0) {
+  if (setItem == 1) {
     const int n = sizeof(SLEEPS) / sizeof(SLEEPS[0]);
     int i = 0;
     while (i < n - 1 && SLEEPS[i] != powerTimeoutSeconds()) i++;
     powerSetTimeoutSeconds(SLEEPS[(i + (lr ? lr : 1) + n) % n]);
-  } else if (setItem == 1) powerSetAlwaysOn(!powerAlwaysOn());
-  else if (setItem == 2) powerSetBigText(!powerBigText());
+  } else if (setItem == 2) powerSetAlwaysOn(!powerAlwaysOn());
+  else if (setItem == 3) powerSetBigText(!powerBigText());
+  else if (setItem == 5 && ok && rt.charging) uiToast("Haal eerst USB eruit");
+  else if (setItem == 5 && ok) {              // accu ijken: twee keer OK, tegen vergissen
+    if (fullAskedAt && millis() - fullAskedAt < 4000) {
+      fullAskedAt = 0;
+      uiToast(powerSetBatteryFull(rt.vbat) ? "Dit is nu 100%" : "Eerst volladen");
+    } else {
+      fullAskedAt = millis();
+      uiToast("Is hij vol? Weer OK");
+    }
+  }
 }
 
 static void keyLamp(int ud, int lr, bool ok, bool okLong, bool repeat) {
   if (okLong) { view = VIEW_TABS; return; }
   DeviceInfo &d = devices[selected];
-  LampPage pages[3];
-  uint8_t n = lampPages(d, pages);
+  LampPage pages[LP_MAX];
+  uint8_t n = lampPages(selected, pages);
   if (lampItem >= n) lampItem = n - 1;
   if (ud && !repeat) lampItem = constrain((int)lampItem + ud, 0, n - 1);
   LampPage p = pages[lampItem];
+  if (p == LP_SWITCH) {
+    if (ok) actSwitch(selected, false);
+    if (lr && d.dimmable) {                        // meteen door naar dimmen
+      for (uint8_t i = 0; i < n; i++) if (pages[i] == LP_DIM) lampItem = i;
+      actDim(selected, lr * 5);
+    }
+    return;
+  }
   if (p == LP_DIM) {
     if (lr) actDim(selected, lr * 5);
     if (ok) actSwitch(selected, false);
@@ -604,8 +760,9 @@ static void keyTabs(int ud, int lr, bool ok, bool okLong, bool repeat) {
   }
   switch (tab) {
     case TAB_LAMPS:
+    case TAB_DEVICES:
       if (!deviceCount) return;
-      selected = constrain((int)selected + ud, 0, deviceCount - 1);
+      move(ud);
       if (ok) actSwitch(selected, false);
       if (okLong) { view = VIEW_LAMP; lampItem = 0; }
       break;
@@ -619,6 +776,8 @@ static void keyTabs(int ud, int lr, bool ok, bool okLong, bool repeat) {
         infoNotify.valid = false;
         haClearNotify();
         tab = TAB_LAMPS;
+        if (!tabVisible(tab)) goTab(1);
+        pick();
       }
       break;
     case TAB_HELP:
@@ -629,10 +788,11 @@ static void keyTabs(int ud, int lr, bool ok, bool okLong, bool repeat) {
 }
 
 void uiHandleKey(uint8_t key, Press type) {
+  chargeAt = 0;                       // elke knop sluit het laadscherm en doet gewoon zijn werk
   if (rt.setupMode) return;
   int f = key == KEY_F1 ? 0 : key == KEY_F2 ? 1 : key == KEY_F3 ? 2 : key == KEY_F4 ? 3 : -1;
   if (f >= 0) {
-    if (type != Press::Short) return;
+    if (type != Press::Short && type != Press::Long) return;     // lang indrukken schakelt ook
     if (favorites[f] < 0 || favorites[f] >= deviceCount) {
       char msg[24];
       snprintf(msg, sizeof(msg), "F%d is nog leeg", f + 1);

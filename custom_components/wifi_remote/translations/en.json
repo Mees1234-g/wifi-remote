@@ -24,7 +24,7 @@
     "step": {
       "init": {
         "title": "Remote devices",
-        "description": "Keep the remote awake while saving. Select up to eight lights or switches in total. F1–F4 are included automatically. Also select the media player you want to control from the music page.",
+        "description": "Keep the remote awake while saving. Select up to sixteen lights or switches in total. F1–F4 are included automatically. Also select the media player you want to control from the music page.",
         "data": {
           "devices": "Devices",
           "f1": "F1",
@@ -38,12 +38,16 @@
           "outside_sensor": "Outdoor temperature",
           "media_player": "Media player"
         }
+      },
+      "names": {
+        "title": "Names on the display",
+        "description": "This is what they are called on the small display. Short works best: at most 23 characters. Leave a name empty to use the name from Home Assistant. Keep the remote awake while saving."
       }
     },
     "error": {
-      "too_many": "Select up to eight devices.",
+      "too_many": "Choose at most sixteen devices.",
       "unknown_entity": "An entity is no longer available.",
-      "device_unavailable": "No confirmation from the remote. Keep it awake and use firmware 0.5.0 or newer."
+      "device_unavailable": "No confirmation from the remote. Keep it awake and use firmware 0.10.0 or newer."
     }
   }
 }

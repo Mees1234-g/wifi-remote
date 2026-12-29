@@ -24,3 +24,21 @@ int clockMinutes() {
   localtime_r(&t, &tm);
   return tm.tm_hour * 60 + tm.tm_min;
 }
+
+uint32_t clockNext(uint16_t minuteOfDay) {
+  time_t now = clockEpoch();
+  if (!now) return 0;
+  struct tm tm;
+  localtime_r(&now, &tm);
+  tm.tm_hour = minuteOfDay / 60;
+  tm.tm_min = minuteOfDay % 60;
+  tm.tm_sec = 0;
+  tm.tm_isdst = -1;                 // klopt dan ook in de nacht dat de klok verzet wordt
+  struct tm tomorrow = tm;
+  time_t at = mktime(&tm);
+  if (at <= now) {
+    tomorrow.tm_mday++;
+    at = mktime(&tomorrow);
+  }
+  return at;
+}

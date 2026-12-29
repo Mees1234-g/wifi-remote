@@ -1,5 +1,5 @@
 #pragma once
-// Opdrachten naar Home Assistant. Elke opdracht krijgt een nummer en wacht op een bevestiging.
+// Opdrachten naar Home Assistant, VEXON, Matter of rechtstreeks naar een Shelly. Elke opdracht krijgt een nummer en wacht op een bevestiging.
 // Is er nog geen verbinding, dan blijft hij maximaal 15 seconden in de wachtrij.
 #include <Arduino.h>
 
@@ -12,6 +12,11 @@ void actMedia(const char *action);                   // "media_play_pause", "med
 void actVolume(int step);
 
 void actAck(const char *json);                       // {"id":12,"ok":true} van Home Assistant
+void actDone(uint16_t id, bool ok, const char *why, bool unreached = false);  // antwoord van Shelly of VEXON; why leeg = algemene melding
+bool actDirect(uint8_t dev);                         // VEXON-lamp die ook rechtstreeks als Shelly te bedienen is
+bool actCanTimer(uint8_t dev);
+int  actTarget(uint8_t dev);                         // loopt er een schakelopdracht: 1 = wordt aan, 0 = uit, -1 = nee
+bool actWantsNet(char *ssid, char *pass);             // Shelly-netwerk voor de oudste opdracht die nog wacht
 void actLoop();
 bool actBusy();                                      // nog iets onderweg: niet gaan slapen
 bool actPending(uint8_t dev);                        // wordt deze lamp nu omgezet?

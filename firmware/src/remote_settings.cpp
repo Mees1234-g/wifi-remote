@@ -1,4 +1,5 @@
 #include "remote_settings.h"
+#include "remote_options.h"
 #include <Preferences.h>
 #include <esp_random.h>
 
@@ -51,7 +52,7 @@ void settingsEnsureCode() {
 }
 
 bool settingsHasWifi() { return settings.wifiSsid.length() > 0; }
-bool settingsHasMqtt() { return settings.mqttHost.length() > 0; }
+bool settingsHasMqtt() { return options.ha && settings.mqttHost.length() > 0; }
 
 String deviceId() {
   uint64_t mac = ESP.getEfuseMac();   // byte 0 = eerste byte van het MAC-adres

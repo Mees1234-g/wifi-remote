@@ -8,7 +8,10 @@ void wlanLoop();
 void wlanStartSetup();
 void wlanStopSetup();
 
-bool wlanConnected();
+bool wlanConnected();             // thuis of op een netwerk van een Shelly
+bool wlanHome();                  // op je thuiswifi
+bool wlanHomeMissing();           // je thuiswifi is er nu niet
+String wlanNet();                 // naam van het Shelly-netwerk waar we op zitten
 bool wlanApActive();
 uint8_t wlanApClients();          // telefoons op het instelnetwerk
 String wlanApSsid();

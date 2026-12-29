@@ -13,4 +13,5 @@ void uiHintMore();                   // de eerste keren: "Houd OK vast voor meer
 void uiDevicesChanged();
 void uiDraw();
 void uiMessage(const char *l1, const char *l2);   // twee regels schermvullend (bv. accu leeg)
+void uiShowCharging();               // paar seconden groot in beeld: aan het opladen
 bool uiAnimating();                  // lopende tekst of beweging: vaker tekenen

@@ -1,5 +1,7 @@
 #include "remote_hw.h"
 #include <Wire.h>
+#include <HWCDC.h>
+#include "remote_power.h"
 
 // ---------- pinnen (zie README) ----------
 static const uint8_t PIN_SDA     = D4;   // GPIO5
@@ -13,8 +15,6 @@ static const uint8_t COLS[3] = {D2, D1, D0};    // kolom A, B, C (ingangen met p
 static const char *const KEY_NAMES[KEY_COUNT] = {"F3", "Omlaag", "F4", "F1", "OK", "F2", "Links", "Omhoog", "Rechts"};
 static const char *const KEY_IDS[KEY_COUNT]   = {"f3", "down", "f4", "f1", "ok", "f2", "left", "up", "right"};
 
-// Spanningsdeler met twee gelijke weerstanden -> factor 2. Pas aan na meten met een multimeter.
-static const float VBAT_FACTOR = 2.0f;
 
 // ---------- display ----------
 U8G2 *oled = nullptr;
@@ -128,11 +128,42 @@ uint32_t hwKeyHeldMs(uint8_t key) {
 const char *keyName(uint8_t key) { return key < KEY_COUNT ? KEY_NAMES[key] : "?"; }
 const char *keyId(uint8_t key) { return key < KEY_COUNT ? KEY_IDS[key] : "?"; }
 
+// ---------- lader ----------
+// Het laadlampje van de XIAO hangt niet aan een pin. Daarom twee manieren:
+//  1. USB van een computer: herkenbaar aan het dataverkeer, werkt altijd.
+//  2. Gewone lader: alleen met de 5V-pin via 10k/20k op D6 (zie README). Zonder die
+//     draad houdt de interne pull-down de pin laag en telt hij gewoon niet mee.
+static const uint8_t PIN_VBUS = D6;   // GPIO43, op J4
+
+bool hwVbusPin() {
+  static bool ready = false;
+  if (!ready) {
+    pinMode(PIN_VBUS, INPUT_PULLDOWN);
+    delay(2);
+    ready = true;
+  }
+  return digitalRead(PIN_VBUS) == HIGH;
+}
+
+bool hwOnCharger() {
+  static uint32_t lastSeen = 0;
+  uint32_t now = millis();
+  // Vlak na het opstarten meldt de USB-driver altijd even "verbonden".
+  if ((now > 500 && HWCDC::isPlugged()) || hwVbusPin()) lastSeen = now ? now : 1;
+  return lastSeen && now - lastSeen < 700;   // korte onderbrekingen van de USB-klok negeren
+}
+
 // ---------- accu ----------
+float hwQuietVolts() {
+  uint32_t mv = 0;
+  for (int i = 0; i < 64; i++) mv += analogReadMilliVolts(PIN_VBAT);
+  return mv / 64.0f * 2 / 1000.0f;
+}
+
 float hwBatteryVolts() {
   uint32_t mv = 0;
   for (int i = 0; i < 16; i++) mv += analogReadMilliVolts(PIN_VBAT);
-  return (mv / 16.0f) * VBAT_FACTOR / 1000.0f;
+  return (mv / 16.0f) * powerBatteryFactor() / 1000.0f;
 }
 
 // Ruwe ontlaadcurve van een 1-cel LiPo (rust, kamertemperatuur).

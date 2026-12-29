@@ -34,6 +34,10 @@ MEDIA_ACTIONS = {
 }
 # Was Home Assistant uit toen een timer afliep, dan de lamp alsnog uitzetten, maar niet uren later.
 TIMER_GRACE = timedelta(hours=1)
+# Zo lang wachten we tot een lamp zijn nieuwe stand meldt, en daarna op het zelf opvragen ervan.
+# Samen korter dan de 8 seconden die de afstandsbediening op antwoord wacht.
+CONFIRM_SECONDS = 2.5
+UPDATE_SECONDS = 2.5
 
 
 class Remote:
@@ -123,7 +127,7 @@ class Remote:
     def _changed(self, _event) -> None:
         """Combine quick changes into one message."""
         if self.publish_cancel is None:
-            self.publish_cancel = async_call_later(self.hass, 0.2, self._publish_later)
+            self.publish_cancel = async_call_later(self.hass, 0.05, self._publish_later)
 
     @callback
     def _publish_later(self, _now) -> None:
@@ -200,13 +204,15 @@ class Remote:
 
     async def async_handle_command(self, command: dict) -> None:
         """Execute a command and tell the remote whether it worked."""
+        result: dict[str, Any] = {}
         try:
-            ok = await self.async_command(command)
+            ok = await self.async_command(command, result)
         except (HomeAssistantError, KeyError, ValueError, TypeError) as err:
             _LOGGER.warning("Command from the remote failed: %s", err)
             ok = False
         if (number := command.get("id")) is not None:
-            ack: dict[str, Any] = {"id": number, "ok": ok}
+            # confirmed = de lamp heeft de nieuwe stand echt gemeld; why = tekst voor op het scherm
+            ack: dict[str, Any] = {"id": number, "ok": ok, **result}
             entity = command.get("entity_id")
             if ok and entity in self.entities and (state := self.hass.states.get(entity)):
                 ack["state"] = state.state
@@ -216,7 +222,41 @@ class Remote:
                 return
         await self.async_publish_data()
 
-    async def async_command(self, command: dict) -> bool:
+    async def async_wait_for(self, entity: str, target: str) -> bool:
+        """Wait until the device itself reports the new state; ask for it when it stays silent."""
+
+        def there() -> bool:
+            state = self.hass.states.get(entity)
+            return state is not None and state.state == target
+
+        if there():
+            return True
+        changed = asyncio.Event()
+
+        @callback
+        def check(_event) -> None:
+            if there():
+                changed.set()
+
+        cancel = async_track_state_change_event(self.hass, [entity], check)
+        try:
+            await asyncio.wait_for(changed.wait(), CONFIRM_SECONDS)
+        except TimeoutError:
+            pass
+        finally:
+            cancel()
+        if not there() and self.hass.services.has_service("homeassistant", "update_entity"):
+            try:
+                await asyncio.wait_for(
+                    self.hass.services.async_call(
+                        "homeassistant", "update_entity", {"entity_id": entity}, blocking=True
+                    ), UPDATE_SECONDS,
+                )
+            except (TimeoutError, HomeAssistantError) as err:
+                _LOGGER.debug("Could not refresh %s: %s", entity, err)
+        return there()
+
+    async def async_command(self, command: dict, result: dict[str, Any]) -> bool:
         """Execute commands for devices assigned to this remote."""
         entity = command.get("entity_id")
         action = command.get("action")
@@ -226,6 +266,7 @@ class Remote:
             player = self.entry.options.get("media_player")
             state = self.hass.states.get(player) if player else None
             if not state or state.state == "unavailable":
+                result["why"] = "Speler niet bereikbaar"
                 return False
             if action == "volume_set":
                 level = max(0, min(100, int(command["percent"]))) / 100
@@ -237,16 +278,20 @@ class Remote:
             return True
 
         if entity not in self.entities:
+            result["why"] = "Niet gekozen in HA"
             return False
         if action == "timer_cancel":
             await self.async_clear_timer(entity)
             return True
         state = self.hass.states.get(entity)
         if not state or state.state == "unavailable":
+            result["why"] = "Niet bereikbaar in HA"
             return False
         if action in ("toggle", "turn_on", "turn_off"):
+            target = {"turn_on": "on", "turn_off": "off"}.get(action) or ("off" if state.state == "on" else "on")
             await call("homeassistant", action, {"entity_id": entity}, blocking=True)
-            if action == "turn_off":
+            result["confirmed"] = await self.async_wait_for(entity, target)
+            if target == "off" and result["confirmed"]:
                 await self.async_clear_timer(entity)
         elif action == "brightness" and entity.startswith("light."):
             percent = max(1, min(100, int(command["percent"])))

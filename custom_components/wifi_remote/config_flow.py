@@ -67,8 +67,35 @@ class WifiRemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return WifiRemoteOptionsFlow()
 
 
+def _short(name: Any) -> str:
+    """The remote stores at most 23 bytes; never cut a character in half."""
+    return str(name).strip().encode("utf-8")[:23].decode("utf-8", "ignore")
+
+
 class WifiRemoteOptionsFlow(config_entries.OptionsFlow):
-    """Save assignments to the remote, including its four shortcuts."""
+    """Save assignments to the remote, including its four shortcuts and names."""
+
+    async def async_step_names(self, user_input: dict[str, Any] | None = None):
+        """Choose how every device is called on the small display."""
+        remote = self.hass.data[DOMAIN][self.config_entry.entry_id]
+        errors = {}
+        if user_input is not None or not self._names:
+            for entity_id in self._names:
+                # Leeg gelaten: de naam uit Home Assistant.
+                state = self.hass.states.get(entity_id)
+                own = _short((user_input or {}).get(entity_id) or "")
+                self._names[entity_id] = own or _short(state.name if state else entity_id)
+            config = {
+                "entities": list(self._names), "names": list(self._names.values()),
+                "favorites": self._favorites,
+            }
+            if config == remote.config or await remote.async_apply(config):
+                return self.async_create_entry(title="", data=self._info)
+            errors["base"] = "device_unavailable"
+        schema = vol.Schema({vol.Optional(entity_id): selector.TextSelector() for entity_id in self._names})
+        return self.async_show_form(
+            step_id="names", data_schema=self.add_suggested_values_to_schema(schema, self._names), errors=errors,
+        )
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         remote = self.hass.data[DOMAIN][self.config_entry.entry_id]
@@ -84,25 +111,20 @@ class WifiRemoteOptionsFlow(config_entries.OptionsFlow):
             elif any(not self.hass.states.get(e) for e in devices):
                 errors["base"] = "unknown_entity"
             else:
-                names = []
+                names = {}
                 # Zelfgekozen namen van lampen die er al op stonden blijven bewaard.
                 current = dict(zip(remote.config.get("entities", []), remote.config.get("names", [])))
                 for entity_id in devices:
                     if current.get(entity_id):
-                        names.append(current[entity_id])
+                        names[entity_id] = current[entity_id]
                         continue
                     state = self.hass.states.get(entity_id)
                     name = state.attributes.get("friendly_name", entity_id)
-                    names.append(str(name).encode("utf-8")[:23].decode("utf-8", "ignore"))
-                config = {
-                    "entities": devices,
-                    "names": names,
-                    "favorites": [devices.index(e) if e in devices else -1 for e in favorites],
-                }
-                if config == remote.config or await remote.async_apply(config):
-                    info = {key: user_input[key] for key in INFO_FIELDS if user_input.get(key)}
-                    return self.async_create_entry(title="", data=info)
-                errors["base"] = "device_unavailable"
+                    names[entity_id] = _short(name)
+                self._names = names
+                self._favorites = [devices.index(e) if e in devices else -1 for e in favorites]
+                self._info = {key: user_input[key] for key in INFO_FIELDS if user_input.get(key)}
+                return await self.async_step_names()
 
         entities = remote.config.get("entities", [])
         favorites = remote.config.get("favorites", [-1] * 4)
