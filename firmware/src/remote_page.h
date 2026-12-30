@@ -66,8 +66,10 @@ select{padding:7px 8px;border:1px solid var(--line);border-radius:8px;background
 
 <section><h2>Hoe wil je verbinden?</h2>
 <div id="cons"></div>
-<h2 style="margin-top:16px">Wat wil je op het scherm?</h2>
+<h2 style="margin-top:16px">Welke pagina's wil je op het schermpje?</h2>
 <div id="opts"></div>
+<h2 style="margin-top:16px">In het menu van een lamp</h2>
+<div id="menu"></div>
 <div class="actions"><button type="button" id="optsave">Keuzes opslaan en herstarten</button></div>
 </section>
 
@@ -271,7 +273,7 @@ function render(){
  for(const [g,title] of [[0,'Lampen'],[1,'Apparaten']]){
   const at=devs.map((d,i)=>i).filter(i=>(devs[i].group||0)===g);
   if(!at.length)continue;
-  const h=document.createElement('h3');h.textContent='Pagina '+title;dl.appendChild(h);
+  const h=document.createElement('h3');h.textContent='Pagina '+title+(opt[g?'devices':'lamps']===false?' (staat uit bij de keuzes)':'');dl.appendChild(h);
   at.forEach((i,n)=>{
    const d=devs[i],r=document.createElement('div');r.className='dev';
    const wifi=isSh(d.id)&&(opt.ble||opt.net)?'<select data-k="route" aria-label="Verbinding">'+['Automatisch','Alleen wifi','Alleen Bluetooth'].map((t,n)=>n==2&&(!opt.ble||(hosts[d.id.split('/')[1]]||{}).gen===1)?'':'<option value="'+n+'"'+((d.route||0)==n?' selected':'')+'>'+t+'</option>').join('')+'</select>':'';
@@ -370,9 +372,11 @@ $('shprobe').onclick=probe;
 let opt={};
 const CONS=[['shelly',"Shelly via wifi",'Rechtstreeks, zonder Home Assistant'],['vexon','VEXON','Je eigen miniserver'],['ha','Home Assistant','Via MQTT'],
  ['ble','Shelly via Bluetooth','Werkt zonder wifi, je ziet niet of het gelukt is'],['net','Shelly via hun eigen wifi','Werkt zonder thuiswifi, ook voor Dimmers'],['matter','Matter','Knoppen voor Apple Home en Google Home. Kan niet samen met Bluetooth']];
-const OPTS=[['timers','Timers','Uit over of uit om, in het menu van een lamp'],['media','Pagina Muziek','Uit Home Assistant'],['house','Pagina Huis','Stroom en temperatuur, uit Home Assistant'],['notify','Pagina Melding','Uit Home Assistant'],['help','Pagina Uitleg','De knoppen uitgelegd']];
+const HA=['media','house','notify'];
+const OPTS=[['lamps','Lampen','Aan, uit en dimmen'],['devices','Apparaten','Stekkers en schakelaars, aan en uit'],['media','Muziek','Afspelen, volume en volgende nummer, via Home Assistant'],['house','Huis','Stroom en temperatuur, via Home Assistant'],['notify','Meldingen','Berichten uit Home Assistant'],['help','Uitleg','Wat elke knop doet']];
+const MENU=[['timers','Timers','Vanzelf uit na een tijd, of om een tijdstip']];
 function showOpts(){
- for(const [box,l] of [['cons',CONS],['opts',OPTS]]){
+ for(const [box,l] of [['cons',CONS],['opts',OPTS],['menu',MENU]]){
   $(box).innerHTML=l.map(([k,t,u])=>'<label class="opt"><input type="checkbox" id="o_'+k+'"'+(opt[k]?' checked':'')+'><span>'+t+'<small>'+u+'</small></span></label>').join('');
  }
  const pick=k=>$('o_'+k);
@@ -380,11 +384,14 @@ function showOpts(){
  pick('net').onchange=()=>{if(pick('net').checked)pick('shelly').checked=true};
  pick('matter').onchange=()=>{if(pick('matter').checked)pick('ble').checked=false};
  pick('shelly').onchange=()=>{if(!pick('shelly').checked)pick('ble').checked=pick('net').checked=false};
+ const ha=()=>HA.forEach(k=>{pick(k).disabled=!pick('ha').checked;pick(k).parentNode.style.opacity=pick('ha').checked?1:.45});
+ pick('ha').onchange=ha;ha();
  document.querySelectorAll('[data-con]').forEach(e=>e.classList.toggle('off',!opt[e.dataset.con]));
 }
 $('optsave').onclick=async()=>{
+ if(!OPTS.some(([k])=>$('o_'+k).checked&&!$('o_'+k).disabled)){msg('Kies minstens een pagina voor het schermpje.');return}
  if(dirty&&!confirm('Je lampenlijst is nog niet opgeslagen. Toch herstarten?'))return;
- const o={};[...CONS,...OPTS].forEach(([k])=>o[k]=$('o_'+k).checked);
+ const o={};[...CONS,...OPTS,...MENU].forEach(([k])=>o[k]=$('o_'+k).checked);
  try{
   const r=await fetch('/api/options?restart=1',{method:'POST',headers:{'Content-Type':'application/json',...XR},body:JSON.stringify(o)});
   if(!r.ok){msg(await r.text());return}

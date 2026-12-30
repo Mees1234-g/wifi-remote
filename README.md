@@ -1,6 +1,6 @@
 # Wifi Remote voor Home Assistant
 
-Zelfgebouwde wifi-afstandsbediening (XIAO ESP32-S3) met schermpje. Vanaf firmware 0.9.0 kies je op de webpagina hoe hij verbindt: Shelly via wifi, VEXON, Home Assistant, Shelly via Bluetooth, Shelly via hun eigen wifi, of Matter. Gebruik je Home Assistant, dan hoort daar integratie 0.3.0 bij.
+Zelfgebouwde wifi-afstandsbediening (XIAO ESP32-S3) met schermpje. Vanaf firmware 0.9.0 kies je op de webpagina hoe hij verbindt: Shelly via wifi, VEXON, Home Assistant, Shelly via Bluetooth, Shelly via hun eigen wifi, of Matter. Gebruik je Home Assistant, dan hoort daar integratie 0.4.0 bij.
 
 ## Bediening
 
@@ -16,7 +16,7 @@ Zelfgebouwde wifi-afstandsbediening (XIAO ESP32-S3) met schermpje. Vanaf firmwar
 
 Deze uitleg staat ook op het scherm, onder het vraagteken. Pagina's voor muziek, huis en meldingen verschijnen alleen als daar gegevens voor zijn.
 
-Lampen en apparaten (stekkers, schakelaars) hebben elk een eigen tabblad.
+Er zijn zes pagina's: Lampen, Apparaten, Muziek, Huis, Meldingen en Uitleg. Op de webpagina vink je aan welke je wilt zien. Een aangevinkte pagina staat er altijd, ook als er nog niets op te zien is. Muziek, Huis en Meldingen werken alleen met Home Assistant. Bij een nieuwe melding staat er een stipje bij de bel.
 
 Zo lees je de schakelaar achter een naam:
 
@@ -27,19 +27,33 @@ Zo lees je de schakelaar achter een naam:
 
 Staat er "... reageert niet", dan heeft Home Assistant de opdracht wel verstuurd, maar meldt de lamp geen nieuwe stand (vanaf integratie 0.3.0).
 
+## Muziek
+
+Kies eerst in Home Assistant je speler: Instellingen > Apparaten en diensten > Wifi Remote > Configureren > **Mediaplayer**. Houd de afstandsbediening daarbij wakker.
+
+| Knop op de pagina Muziek | Wat hij doet |
+|---|---|
+| OK | Afspelen of pauze |
+| Omhoog / omlaag | Volume |
+| OK vasthouden | Naar vorige/volgende; nog een keer OK is terug |
+| Daarna links / rechts kort | Vorig of volgend nummer |
+| Daarna links / rechts vasthouden | Spoelen, tot je loslaat |
+
+Bij radio kun je niet spoelen of naar het volgende nummer. Het scherm zegt dan "Kan niet bij deze bron".
+
 ## Namen en indeling
 
 Op de webpagina bij **Namen en indeling op het schermpje** verander je elke naam, kies je per stuk Lamp of Apparaat en zet je ze op volgorde. Klik daarna op **Opslaan**. De namen kunnen ook in Home Assistant: bij Wifi Remote op Configureren, in de tweede stap. Hooguit 23 tekens; past een naam niet, dan loopt hij langs als je hem kiest.
 
 ## Kiezen hoe hij verbindt
 
-Open de webpagina (IP-adres: F3 + F4) en kies bij **Hoe wil je verbinden?** wat je gebruikt. Wat uit staat, start niet en zie je ook niet op de pagina. Daaronder kies je welke onderdelen op het scherm komen. Klik op **Keuzes opslaan en herstarten**.
+Open de webpagina (IP-adres: F3 + F4) en kies bij **Hoe wil je verbinden?** wat je gebruikt. Wat uit staat, start niet en zie je ook niet op de pagina. Daaronder kies je welke pagina's op het schermpje komen, en of je timers in het menu van een lamp wilt. Klik op **Keuzes opslaan en herstarten**.
 
 | Verbinding | Thuiswifi nodig | Zie je de echte stand? | Wat is er nodig? |
 |---|---|---|---|
 | Shelly via wifi | ja | ja | niets extra |
 | VEXON | ja | ja | koppelcode uit VEXON Config |
-| Home Assistant | ja | ja | MQTT en integratie 0.3.0 |
+| Home Assistant | ja | ja | MQTT en integratie 0.4.0 |
 | Shelly via Bluetooth | nee | nee, alleen "verstuurd" | script op de Shelly (geen Gen1) |
 | Shelly via hun eigen wifi | nee | ja | een hoofd-Shelly (Plus, Pro of nieuwer) |
 | Matter | ja | nee, het zijn knoppen | hub van Apple of Google |
@@ -82,7 +96,7 @@ Goed om te weten:
 ## Bijwerken vanaf 0.4.x
 
 1. **Eerst Home Assistant.** Werk de integratie bij via HACS, of vervang de map `custom_components/wifi_remote`. Herstart Home Assistant.
-2. **Dan de afstandsbediening.** Zet hem op "Altijd aan", open zijn webpagina en upload `firmware/firmware-v0.10.0.bin`.
+2. **Dan de afstandsbediening.** Zet hem op "Altijd aan", open zijn webpagina en upload `firmware/firmware-v0.12.0.bin`.
 3. Je wifi, MQTT-gegevens en lampen blijven bewaard. Zet "Altijd aan" daarna weer uit.
 
 Zonder integratie 0.2.0 of nieuwer meldt het scherm "Geen antwoord", omdat de bevestiging dan ontbreekt.

@@ -4,7 +4,8 @@
 
 struct Options {
   bool shelly, vexon, ha, ble, shellyNet, matter;           // verbindingen
-  bool tabMedia, tabHouse, tabNotify, tabHelp, timers;      // scherm
+  bool tabLamps, tabDevices, tabMedia, tabHouse, tabNotify, tabHelp;   // pagina's op het scherm
+  bool timers;
 };
 extern Options options;
 

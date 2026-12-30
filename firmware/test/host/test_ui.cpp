@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 9; i++) press(KEY_UP);
 
   // tabbladen verschijnen alleen als er iets is
-  press(KEY_RIGHT);
+  press(KEY_LEFT);
   shot("uitleg");
   press(KEY_DOWN, 1200);
   shot("uitleg_onder");
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
   energyParse(R"({"power":340,"today":6.2})");
   climateParse(R"({"temp":20.6,"humidity":52,"outside":null})");
   notifyParse(R"({"title":"Wasmachine klaar","message":"Het programma is om 16:20 afgelopen, haal hem leeg"})");
-  press(KEY_RIGHT);
+  press(KEY_RIGHT); press(KEY_RIGHT);
   shot("muziek_naam");
   run(3500);
   shot("muziek");
@@ -221,6 +221,12 @@ int main(int argc, char **argv) {
   shot("muziek_nummers");
   press(KEY_RIGHT);
   check(lastHas("media_next_track"), "volgend nummer");
+  n = sent.size();
+  raw = 1u << KEY_LEFT; run(1300);
+  shot("muziek_spoelen");
+  check(sent.size() == n && actSeeking() < 0, "spoelen telt op tot je loslaat");
+  raw = 0; run(700);
+  check(sent.size() == n + 1 && lastHas("media_seek_by") && lastHas("\"seconds\":-"), "een keer verstuurd, geen vorig nummer");
   press(KEY_OK);
   press(KEY_RIGHT); run(1600);
   shot("huis");
@@ -452,6 +458,79 @@ int main(int argc, char **argv) {
     press(KEY_OK);
     check(devices[23].on == false || actPending(23), "nummer 24 te kiezen");
   }
+
+  // zes pagina's, aan te vinken op de webpagina
+  check(optionsApply(R"({"lamps":true,"devices":true,"media":true,"house":true,"notify":true,"help":true,"ha":true})"), "alle pagina's aan");
+  devicesApplyConfig(R"({"entities":["light.a"],"names":["Bank"],"favorites":[0,-1,-1,-1],"groups":[0]})", false);
+  devicesReport(devices[0], true, false, false, 0, 0);
+  infoMedia.valid = infoEnergy.valid = infoClimate.valid = infoNotify.valid = false;
+  uiDevicesChanged();
+  uiBegin();
+  run(2500);
+  shot("zes_lampen");
+  const char *names[] = {"zes_apparaten_leeg", "zes_muziek_leeg", "zes_huis_leeg", "zes_meldingen_leeg", "zes_uitleg"};
+  for (const char *name : names) {
+    press(KEY_RIGHT);
+    if (name == names[3]) shot("zes_naam");
+    if (name == names[1]) {                        // speler stopt tijdens vorige/volgende
+      infoMedia.valid = infoMedia.active = true; press(KEY_OK, 800);
+      infoMedia.valid = infoMedia.active = false;
+      press(KEY_RIGHT); press(KEY_LEFT);
+    }
+    run(2500);
+    n = sent.size();
+    if (name != names[4]) { press(KEY_OK); press(KEY_OK, 800); press(KEY_DOWN); }
+    check(sent.size() == n, "lege pagina doet niets");
+    run(2500);
+    shot(name);
+  }
+  rt.charging = true; shot("zes_opladen"); rt.charging = false;
+  press(KEY_RIGHT);
+  press(KEY_OK);
+  check(lastHas("light.a"), "na zes pagina's weer bij de lampen");
+  infoNotify.valid = true; run(2500); shot("zes_nieuwe_melding"); infoNotify.valid = false;
+  optionsApply(R"({"lamps":false,"media":false,"house":false,"notify":false,"help":false})");
+  run(2500);
+  shot("alleen_pagina_apparaten");
+  optionsApply(R"({"devices":false,"media":true,"ha":false})");
+  run(100);
+  press(KEY_RIGHT); press(KEY_LEFT);
+  n = sent.size();
+  press(KEY_OK);
+  check(sent.size() > n, "nooit zonder pagina: dan toch de lampen");
+  optionsApply(R"({"lamps":true,"devices":true,"media":true,"house":true,"notify":true,"help":true,"ha":true})");
+
+  // video van 29 december: tijdens het dimmen kwam er een stand zonder helderheid
+  actReset();
+  answer = true; ackState = "on"; extra = ",\"confirmed\":true";
+  optionsApply(R"({"timers":true})");
+  devicesApplyConfig(R"({"entities":["light.wand","light.nieuw"],"names":["wandlamp","Nieuw"],"favorites":[-1,-1,-1,-1],"groups":[0,0]})", false);
+  devicesReport(devices[0], true, true, true, 100, 0);
+  devicesReport(devices[1], true, true, false, 0, 0);
+  uiDevicesChanged();
+  uiBegin();
+  press(KEY_UP);
+  press(KEY_OK, 800);
+  press(KEY_DOWN);
+  press(KEY_LEFT);
+  devicesReport(devices[0], true, true, false, 0, 0);
+  shot("dimmen_stand_zonder_helderheid");
+  uint8_t was = devices[0].bright;
+  press(KEY_LEFT);
+  check(devices[0].bright == was - 5, "blijft op dimmen staan");
+  press(KEY_DOWN);
+  shot("dimmen_daarna_tijd");
+  press(KEY_OK, 800);
+  press(KEY_DOWN);
+  press(KEY_OK, 800);
+  press(KEY_DOWN);                                 // Uit over, lamp nog niet bekend als dimbaar
+  devicesReport(devices[1], true, true, true, 60, 0);
+  press(KEY_RIGHT);
+  shot("tijd_blijft_tijd");
+  check(devices[1].bright == 60, "tijdpagina wordt geen dimpagina");
+  press(KEY_OK, 800);
+  devicesApplyConfig(R"({"entities":["switch.x"],"names":["X"],"favorites":[-1,-1,-1,-1]})", false);
+  check(!devices[0].dimmable, "ander apparaat op die plek: opnieuw bepalen");
 
   // knoppen: weckknop genegeerd, F-toets niet, combinatie geeft geen losse knoppen
   {

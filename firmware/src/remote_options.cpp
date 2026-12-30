@@ -2,12 +2,13 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 
-Options options = {true, false, true, false, false, false, true, true, true, true, true};
+Options options = {true, false, true, false, false, false, true, true, true, true, true, true, true};
 
 struct Field { const char *key; bool Options::*field; bool standard; };
 static const Field FIELDS[] = {
   {"shelly", &Options::shelly, true},   {"vexon", &Options::vexon, false},   {"ha", &Options::ha, true},
   {"ble", &Options::ble, false},        {"net", &Options::shellyNet, false}, {"matter", &Options::matter, false},
+  {"lamps", &Options::tabLamps, true},  {"devices", &Options::tabDevices, true},
   {"media", &Options::tabMedia, true},  {"house", &Options::tabHouse, true}, {"notify", &Options::tabNotify, true},
   {"help", &Options::tabHelp, true},    {"timers", &Options::timers, true},
 };

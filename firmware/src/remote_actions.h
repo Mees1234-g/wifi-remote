@@ -10,6 +10,8 @@ void actTimerAt(uint8_t dev, uint16_t minuteOfDay);
 void actTimerStop(uint8_t dev);
 void actMedia(const char *action);                   // "media_play_pause", "media_next_track", ...
 void actVolume(int step);
+void actSeek(int seconds);                           // spoelen; stappen worden opgeteld tot je loslaat
+int  actSeeking();                                   // nog niet verstuurde seconden
 
 void actAck(const char *json);                       // {"id":12,"ok":true} van Home Assistant
 void actDone(uint16_t id, bool ok, const char *why, bool unreached = false);  // antwoord van Shelly of VEXON; why leeg = algemene melding

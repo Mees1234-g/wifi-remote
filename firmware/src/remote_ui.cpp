@@ -25,7 +25,7 @@ static Tab tab = TAB_LAMPS;
 static uint8_t lampItem = 0, setItem = 0, helpTop = 0;
 static uint8_t stepIn = 3;
 static uint16_t timeAt = 23 * 60;
-static bool skipMode = false;
+static bool skipMode = false, seeked = false;
 static uint32_t fullAskedAt = 0, chargeAt = 0;
 static uint32_t tabAt = 0, toastAt = 0, titleAt = 0;
 static char toast[40] = "";
@@ -33,7 +33,7 @@ static bool marquee = false;
 
 static const uint16_t STEPS[] = {5, 10, 15, 30, 45, 60, 90, 120, 180, 240, 360, 480};
 static const uint16_t SLEEPS[] = {15, 30, 60, 120, 300, 600};
-static const char *const TAB_NAMES[] = {"Lampen", "Apparaten", "Muziek", "Huis", "Melding", "Uitleg"};
+static const char *const TAB_NAMES[] = {"Lampen", "Apparaten", "Muziek", "Huis", "Meldingen", "Uitleg"};
 static const uint8_t SET_ROWS = 7;
 
 // ── tekenhulp ────────────────────────────────────────────
@@ -163,7 +163,7 @@ static const char *splitMinutes(char *out, size_t n, int m) {
 }
 
 // ── welke tabbladen zijn er? ─────────────────────────────
-// Alleen tonen wat er echt is: geen muziekspeler gekozen = geen muziektabblad.
+// Wat op de webpagina is aangevinkt staat er altijd, ook als er nog niets op te zien is.
 static bool isDevice(uint8_t i) { return devices[i].group == GROUP_DEVICE; }
 static bool anyOf(bool device) {
   for (uint8_t i = 0; i < deviceCount; i++) if (isDevice(i) == device) return true;
@@ -171,16 +171,19 @@ static bool anyOf(bool device) {
 }
 static bool tabVisible(Tab t) {
   switch (t) {
-    case TAB_LAMPS:   return anyOf(false) || !anyOf(true);
-    case TAB_DEVICES: return anyOf(true);
-    case TAB_MEDIA:  return infoMedia.valid && options.tabMedia;
-    case TAB_HOUSE:  return options.tabHouse && (infoEnergy.valid || infoClimate.valid);
-    case TAB_NOTIFY: return infoNotify.valid && options.tabNotify;
+    case TAB_LAMPS:                                // er blijft altijd minstens een pagina over
+      return options.tabLamps || !(options.tabDevices || options.tabHelp ||
+             (options.ha && (options.tabMedia || options.tabHouse || options.tabNotify)));
+    case TAB_DEVICES: return options.tabDevices;
+    case TAB_MEDIA:   return options.ha && options.tabMedia;
+    case TAB_HOUSE:   return options.ha && options.tabHouse;
+    case TAB_NOTIFY:  return options.ha && options.tabNotify;
     case TAB_HELP:   return options.tabHelp;
     default:         return true;
   }
 }
 static bool onList() { return tab == TAB_LAMPS || tab == TAB_DEVICES; }
+static bool hasRow() { return onList() && anyOf(tab == TAB_DEVICES); }   // staat er iets om te kiezen?
 // Kiest op dit tabblad de vorige keuze, of anders de eerste.
 static void pick() {
   if (!onList()) return;
@@ -214,15 +217,17 @@ static void drawTop() {
   bool named = tabAt && now - tabAt < 1500;        // net gewisseld: naam van de pagina, anders de klok
   int count = 0;
   for (int t = 0; t < TAB_COUNT; t++) count += tabVisible((Tab)t);
-  bool room = count * 13 + 4 < (rt.charging ? 104 : 111) - width(F_BOLD, TAB_NAMES[tab]);
+  int step = count > 5 ? 11 : 13;                  // zes pagina's: iets dichter op elkaar, dan past de klok
+  bool room = count * step + 4 < (rt.charging ? 104 : 111) - width(F_BOLD, TAB_NAMES[tab]);
   for (int t = 0; t < TAB_COUNT; t++) {
     if (!tabVisible((Tab)t) || (named && !room && t != tab)) continue;   // te vol: even alleen dit tabblad
     if (t == tab) { u8g2_DrawRBox(g, x, 0, 13, 11, 1); color(0); }
     icon(TAB_ICONS[t], x + 3, 2);
     color(1);
-    if (t == TAB_NOTIFY && t != tab) box(x + 11, 1, 2, 2);
-    x += 13;
+    if (t == TAB_NOTIFY && t != tab && infoNotify.valid) box(x + 10, 1, 2, 2);
+    x += step;
   }
+  if (step < 13) x += 2;                           // het blokje van het laatste icoon steekt uit
   // accu; bij bijna leeg knippert hij
   int right = 111;
   if (rt.charging) {                               // bliksem, en het vullen loopt op
@@ -244,7 +249,7 @@ static void drawTop() {
     int m = clockMinutes();
     if (m >= 0) snprintf(buf, sizeof(buf), "%02d:%02d", m / 60, m % 60);
     int left = right - width(F_TEXT, buf);
-    if (left - 12 >= x) text(F_TEXT, left, 9, buf);
+    if (left - 11 >= x) text(F_TEXT, left, 9, buf);
     else left = right;                             // te veel tabbladen: dan zonder klok
     int sx = left - 11;
     if (rt.linked) wifiIcon(sx, 2, rt.wifiBars);
@@ -274,11 +279,20 @@ static void rowName(const uint8_t *font, int y, int top, int h, const char *s, i
   u8g2_SetMaxClipWindow(g);
 }
 
+static void drawEmpty(const char *title, const char *l1, const char *l2) {
+  textCenter(F_BOLD, 28, title);
+  textCenter(F_TEXT, 42, l1);
+  textCenter(F_TEXT, 53, l2);
+}
+// Pagina uit Home Assistant waar nog niets voor binnen is.
+static void drawNoHa(const char *title, const char *how) {
+  if (rt.linked) drawEmpty(title, how, "Home Assistant");
+  else drawEmpty("Nog geen gegevens", "Wacht op", "Home Assistant");
+}
+
 static void drawList() {
-  if (!deviceCount) {
-    textCenter(F_BOLD, 28, "Nog geen lampen");
-    textCenter(F_TEXT, 42, "Voeg ze toe op de");
-    textCenter(F_TEXT, 53, "webpagina");
+  if (!hasRow()) {
+    drawEmpty(tab == TAB_DEVICES ? "Nog geen apparaten" : "Nog geen lampen", "Voeg ze toe op de", "webpagina");
     return;
   }
   uint8_t list[MAX_DEVICES];
@@ -319,6 +333,7 @@ static void drawList() {
   if (n > rows) box(126, 14 + at * 42 / (n - 1), 2, 8);
 }
 
+static LampPage lampPage = LP_SWITCH;             // de gekozen pagina zelf; het volgnummer kan verschuiven
 static uint8_t lampPages(uint8_t dev, LampPage *out) {
   const DeviceInfo &d = devices[dev];
   uint8_t n = 0;
@@ -328,6 +343,8 @@ static uint8_t lampPages(uint8_t dev, LampPage *out) {
     out[n++] = LP_IN;
     out[n++] = LP_AT;
   }
+  lampItem = 0;                                    // pagina bestaat niet meer: terug naar aan/uit
+  for (uint8_t i = 0; i < n; i++) if (out[i] == lampPage) lampItem = i;
   return n;
 }
 static void hintLR(const char *t) {
@@ -349,7 +366,6 @@ static void drawLamp() {
   const DeviceInfo &d = devices[selected];
   LampPage pages[LP_MAX];
   uint8_t n = lampPages(selected, pages);
-  if (lampItem >= n) lampItem = n - 1;
   header(lampName(selected), actPending(selected) ? "..." : pages[lampItem] == LP_SWITCH ? "" : d.on ? "aan" : "uit");
   char v[16];
   if (pages[lampItem] == LP_SWITCH) {
@@ -398,6 +414,7 @@ static void drawLamp() {
 }
 
 static void drawMedia() {
+  if (!infoMedia.valid) { drawNoHa("Nog geen speler", "Kies hem in"); return; }
   if (!infoMedia.active) {
     textCenter(F_BOLD, 32, "Er speelt niets");
     textCenter(F_TEXT, 62, "OK = afspelen");
@@ -413,13 +430,19 @@ static void drawMedia() {
   }
   text(F_BOLD, 1 - off, 25, title);
   textFit(F_TEXT, 1, 37, infoMedia.artist, 126);
-  icon(IC_SPEAKER, 1, 42);
-  if (infoMedia.volume >= 0) {
+  if (skipMode) {
+    char b[16];
+    int s = abs(actSeeking());
+    if (s) snprintf(b, sizeof(b), "%c %d:%02d", actSeeking() < 0 ? '-' : '+', s / 60, s % 60);
+    textCenter(s ? F_BOLD : F_TEXT, 48, s ? b : "vasthouden = spoelen");
+  } else if (infoMedia.volume >= 0) {
+    icon(IC_SPEAKER, 1, 42);
     char b[8];
     snprintf(b, sizeof(b), "%d%%", infoMedia.volume);
     textRight(F_TEXT, 127, 49, b);
     bar(12, 43, 88, 5, infoMedia.volume);
   } else {
+    icon(IC_SPEAKER, 1, 42);
     arrowV(13, 43, false);
     arrowV(23, 43, true);
     text(F_TEXT, 34, 49, "volume");
@@ -434,7 +457,7 @@ static void drawMedia() {
     color(1);
   } else {
     text(F_TEXT, 1, 62, infoMedia.playing ? "OK pauze" : "OK speel");
-    textRight(F_TEXT, 127, 62, infoMedia.playing ? "speelt" : "gepauzeerd");
+    textRight(F_TEXT, 127, 62, "vast: nummers");
   }
 }
 
@@ -444,6 +467,7 @@ static void cell(int i, const char *label, const char *value) {
   textFit(F_BOLD, x, y + 21, value, 61);
 }
 static void drawHouse() {
+  if (!infoEnergy.valid && !infoClimate.valid) { drawNoHa("Nog geen sensoren", "Kies ze in"); return; }
   char v[24];
   number(v, sizeof(v), infoEnergy.powerW, 0, " W");
   cell(0, "Stroom nu", v);
@@ -459,6 +483,7 @@ static void drawHouse() {
 }
 
 static void drawNotify() {
+  if (!infoNotify.valid) { textCenter(F_BOLD, 40, "Geen meldingen"); return; }
   textFit(F_BOLD, 1, 25, infoNotify.title, 126);
   // bericht over twee regels, afbreken op een spatie
   char line[100];
@@ -588,7 +613,7 @@ static void drawCharging() {
 static bool holdWorks() {
   if (rt.setupMode) return false;
   if (view != VIEW_TABS) return true;
-  return (onList() && deviceCount) || (tab == TAB_MEDIA && infoMedia.active && !skipMode);
+  return hasRow() || (tab == TAB_MEDIA && infoMedia.active && !skipMode);
 }
 
 static void strip() {
@@ -650,7 +675,7 @@ void uiToggleSettings() {
 bool uiAnimating() {
   if (view != VIEW_SETTINGS && onList())           // knipperen zolang er een opdracht loopt
     for (uint8_t i = 0; i < deviceCount; i++) if (actTarget(i) >= 0) return true;
-  return marquee || chargeShown() || rt.connecting || hwKeyHeldMs(KEY_OK) > 150 || (toast[0] && millis() - toastAt < 2200);
+  return marquee || actSeeking() || chargeShown() || rt.connecting || hwKeyHeldMs(KEY_OK) > 150 || (toast[0] && millis() - toastAt < 2200);
 }
 
 void uiDraw() {
@@ -719,13 +744,12 @@ static void keyLamp(int ud, int lr, bool ok, bool okLong, bool repeat) {
   DeviceInfo &d = devices[selected];
   LampPage pages[LP_MAX];
   uint8_t n = lampPages(selected, pages);
-  if (lampItem >= n) lampItem = n - 1;
   if (ud && !repeat) lampItem = constrain((int)lampItem + ud, 0, n - 1);
-  LampPage p = pages[lampItem];
+  LampPage p = lampPage = pages[lampItem];
   if (p == LP_SWITCH) {
     if (ok) actSwitch(selected, false);
     if (lr && d.dimmable) {                        // meteen door naar dimmen
-      for (uint8_t i = 0; i < n; i++) if (pages[i] == LP_DIM) lampItem = i;
+      lampPage = LP_DIM;
       actDim(selected, lr * 5);
     }
     return;
@@ -749,9 +773,13 @@ static void keyLamp(int ud, int lr, bool ok, bool okLong, bool repeat) {
 }
 
 static void keyTabs(int ud, int lr, bool ok, bool okLong, bool repeat) {
+  if (!infoMedia.active) skipMode = false;         // speler gestopt: niet blijven hangen
   if (tab == TAB_MEDIA && skipMode) {
     if (ok || okLong) skipMode = false;
-    else if (lr && !repeat) actMedia(lr > 0 ? "media_next_track" : "media_previous_track");
+    else if (lr && repeat) {                       // vasthouden = spoelen, korte druk gaat via uiHandleKey
+      seeked = true;
+      actSeek(lr * 5);
+    } else if (lr) seeked = false;
     return;
   }
   if (lr) {
@@ -761,18 +789,18 @@ static void keyTabs(int ud, int lr, bool ok, bool okLong, bool repeat) {
   switch (tab) {
     case TAB_LAMPS:
     case TAB_DEVICES:
-      if (!deviceCount) return;
+      if (!hasRow()) return;
       move(ud);
       if (ok) actSwitch(selected, false);
-      if (okLong) { view = VIEW_LAMP; lampItem = 0; }
+      if (okLong) { view = VIEW_LAMP; lampPage = LP_SWITCH; }
       break;
     case TAB_MEDIA:
       if (ud && infoMedia.active) actVolume(-ud * 5);
-      if (ok) actMedia("media_play_pause");
+      if (ok && infoMedia.valid) actMedia("media_play_pause");
       if (okLong && infoMedia.active) skipMode = true;
       break;
     case TAB_NOTIFY:
-      if (ok) {
+      if (ok && infoNotify.valid) {
         infoNotify.valid = false;
         haClearNotify();
         tab = TAB_LAMPS;
@@ -798,6 +826,11 @@ void uiHandleKey(uint8_t key, Press type) {
       snprintf(msg, sizeof(msg), "F%d is nog leeg", f + 1);
       uiToast(msg);
     } else actSwitch(favorites[f], true);
+    return;
+  }
+  if (view == VIEW_TABS && tab == TAB_MEDIA && skipMode && infoMedia.active && type == Press::Short &&
+      (key == KEY_LEFT || key == KEY_RIGHT)) {     // pas bij loslaten: dan weten we dat het geen spoelen was
+    if (!seeked) actMedia(key == KEY_RIGHT ? "media_next_track" : "media_previous_track");
     return;
   }
   bool move = type == Press::Down || type == Press::Repeat;

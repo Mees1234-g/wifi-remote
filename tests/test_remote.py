@@ -3,6 +3,7 @@ import json
 from datetime import timedelta
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry, async_fire_mqtt_message, async_fire_time_changed, async_mock_service,
@@ -165,3 +166,40 @@ async def test_options_and_names(hass, remote, mqtt_mock):
                     "favorites": [1, -1, -1, -1]}
     async_fire_mqtt_message(hass, f"{BASE}/config", json.dumps(sent))
     assert (await task)["type"] == "create_entry"
+
+
+async def test_media_control(hass, remote, mqtt_mock):
+    seek = async_mock_service(hass, "media_player", "media_seek")
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    following = async_mock_service(hass, "media_player", "media_next_track")
+    song = {"media_position": 60, "media_duration": 200, "supported_features": 1 | 2 | 32}
+    since = dt_util.utcnow() - timedelta(seconds=10)
+    hass.states.async_set("media_player.sonos", "playing", {**song, "media_position_updated_at": since})
+    await cmd(hass, action="media_seek_by", entity_id="media_player", seconds=30)
+    assert 99 <= seek[-1].data["seek_position"] <= 103
+    await cmd(hass, action="media_seek_by", entity_id="media_player", seconds=-500)
+    assert seek[-1].data["seek_position"] == 0
+    await cmd(hass, action="media_seek_by", entity_id="media_player", seconds=500)
+    assert seek[-1].data["seek_position"] == 198
+    await cmd(hass, action="media_next_track", entity_id="media_player")
+    assert len(following) == 1 and last(mqtt_mock, "ack")["ok"]
+    # radio: niet pauzeren of verder, wel stoppen
+    hass.states.async_set("media_player.sonos", "playing", {"supported_features": 4096 | 16384})
+    await cmd(hass, action="media_play_pause", entity_id="media_player")
+    assert len(stop) == 1
+    for action, why in (("media_next_track", "Kan niet bij deze bron"), ("media_seek_by", "Spoelen kan hier niet")):
+        await cmd(hass, action=action, entity_id="media_player", seconds=5)
+        assert last(mqtt_mock, "ack") == {"id": 7, "ok": False, "why": why}
+
+
+async def test_media_refused(hass, remote, mqtt_mock):
+    async def refuse(call):
+        raise HomeAssistantError("niets in de wachtrij")
+
+    hass.services.async_register("media_player", "media_play_pause", refuse)
+    hass.states.async_set("media_player.sonos", "idle", {"supported_features": 16384})
+    await cmd(hass, action="media_play_pause", entity_id="media_player")
+    assert last(mqtt_mock, "ack")["why"] == "Start eerst muziek"
+    hass.states.async_set("media_player.sonos", "unavailable")
+    await cmd(hass, action="media_play_pause", entity_id="media_player")
+    assert last(mqtt_mock, "ack")["why"] == "Speler niet bereikbaar"

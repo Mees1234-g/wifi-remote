@@ -111,6 +111,14 @@ void actVolume(int step) {
   volumeChanged = true;
 }
 
+static int seekBy = 0;
+static uint32_t seekAt = 0;
+void actSeek(int seconds) {
+  seekBy = constrain(seekBy + seconds, -900, 900);
+  seekAt = millis();
+}
+int actSeeking() { return seekBy; }
+
 static uint32_t timerPlan[MAX_DEVICES];      // verwachte eindtijd, tot de Shelly hem zelf meldt
 
 static void shellyTimer(uint8_t dev, uint32_t seconds, const char *ok) {
@@ -145,6 +153,7 @@ static bool transmit(const Cmd &c) {
   doc["action"] = c.action;
   doc["entity_id"] = c.target;
   if (!strcmp(c.action, "brightness") || !strcmp(c.action, "volume_set")) doc["percent"] = c.value;
+  if (!strcmp(c.action, "media_seek_by")) doc["seconds"] = c.value;
   if (!strcmp(c.action, "timer_off_in")) doc["minutes"] = c.value;
   if (!strcmp(c.action, "timer_off_at")) {
     char t[24];
@@ -312,6 +321,11 @@ void actLoop() {
     volumeChanged = false;
     add("volume_set", -1, infoMedia.volume);
   }
+  if (seekAt && now - seekAt >= 400) {
+    if (seekBy) add("media_seek_by", -1, seekBy);
+    seekBy = 0;
+    seekAt = 0;
+  }
   devicesTick();
   sendWaiting(now);
   // De lamp meldt zelf al de gevraagde stand: zekerder dan een bevestiging, dus meteen klaar.
@@ -331,7 +345,7 @@ void actLoop() {
 }
 
 bool actBusy() {
-  if (dimDev >= 0 || volumeChanged) return true;
+  if (dimDev >= 0 || volumeChanged || seekAt) return true;
   for (Cmd &c : cmds) if (c.used) return true;
   return false;
 }

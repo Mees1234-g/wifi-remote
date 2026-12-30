@@ -159,7 +159,8 @@ void devicesReport(DeviceInfo &d, bool known, bool on, bool dimmable, int bright
   d.hasReport = d.wantUntil && on != d.on;
   if (!d.hasReport) d.on = on;
   devicesDirty = true;
-  d.dimmable = dimmable;
+  // Een stand zonder helderheid (vaak vlak na het dimmen) maakt een lamp niet ineens ondimbaar.
+  if (dimmable) d.dimmable = true;
   d.timerAt = timerAt;
   // Tijdens het dimmen niet terugspringen naar een oudere waarde.
   if (bright > 0 && (int32_t)(millis() - d.localUntil) >= 0) d.bright = min(bright, 100);

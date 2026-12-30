@@ -32,6 +32,10 @@ MEDIA_ACTIONS = {
     "media_play", "media_pause", "media_play_pause", "media_stop",
     "volume_up", "volume_down", "media_next_track", "media_previous_track",
 }
+# Wat een speler moet kunnen (bits van supported_features).
+CAN_PAUSE, CAN_SEEK, CAN_VOLUME_SET, CAN_STOP, CAN_PLAY = 1, 2, 4, 4096, 16384
+NEEDS = {"media_previous_track": 16, "media_next_track": 32, "media_play": CAN_PLAY, "media_pause": CAN_PAUSE,
+         "media_stop": CAN_STOP, "volume_set": CAN_VOLUME_SET, "media_seek_by": CAN_SEEK}
 # Was Home Assistant uit toen een timer afliep, dan de lamp alsnog uitzetten, maar niet uren later.
 TIMER_GRACE = timedelta(hours=1)
 # Zo lang wachten we tot een lamp zijn nieuwe stand meldt, en daarna op het zelf opvragen ervan.
@@ -263,19 +267,7 @@ class Remote:
         call = self.hass.services.async_call
 
         if entity == "media_player":
-            player = self.entry.options.get("media_player")
-            state = self.hass.states.get(player) if player else None
-            if not state or state.state == "unavailable":
-                result["why"] = "Speler niet bereikbaar"
-                return False
-            if action == "volume_set":
-                level = max(0, min(100, int(command["percent"]))) / 100
-                await call("media_player", "volume_set", {"entity_id": player, "volume_level": level}, blocking=True)
-            elif action in MEDIA_ACTIONS:
-                await call("media_player", action, {"entity_id": player}, blocking=True)
-            else:
-                return False
-            return True
+            return await self.async_media(command, result)
 
         if entity not in self.entities:
             result["why"] = "Niet gekozen in HA"
@@ -309,6 +301,54 @@ class Remote:
                 when += timedelta(days=1)
             await self.async_set_timer(entity, dt_util.as_utc(when))
         else:
+            return False
+        return True
+
+    async def async_media(self, command: dict, result: dict[str, Any]) -> bool:
+        """Control the chosen media player and say why when it does not work."""
+        action = command.get("action")
+        player = self.entry.options.get("media_player")
+        state = self.hass.states.get(player) if player else None
+        if not player:
+            result["why"] = "Kies speler in HA"
+            return False
+        if not state or state.state == "unavailable":
+            result["why"] = "Speler niet bereikbaar"
+            return False
+        features = state.attributes.get("supported_features")
+        if not isinstance(features, int):
+            features = -1                               # onbekend: gewoon proberen
+        playing = state.state in ("playing", "buffering")
+        data: dict[str, Any] = {"entity_id": player}
+        if action == "media_play_pause" and playing and not features & CAN_PAUSE and features & CAN_STOP:
+            action = "media_stop"                       # radio kan vaak niet pauzeren, wel stoppen
+        if (need := NEEDS.get(action)) and not features & need:
+            result["why"] = "Spoelen kan hier niet" if action == "media_seek_by" else "Kan niet bij deze bron"
+            return False
+        if action == "volume_set":
+            data["volume_level"] = max(0, min(100, int(command["percent"]))) / 100
+        elif action == "media_seek_by":
+            position = state.attributes.get("media_position")
+            if not isinstance(position, (int, float)):
+                result["why"] = "Spoelen kan hier niet"
+                return False
+            since = state.attributes.get("media_position_updated_at")
+            if isinstance(since, str):
+                since = dt_util.parse_datetime(since)
+            if playing and since:
+                position += max(0, (dt_util.utcnow() - since).total_seconds())
+            position = max(0, position + max(-900, min(900, int(command["seconds"]))))
+            duration = state.attributes.get("media_duration")
+            if isinstance(duration, (int, float)) and duration > 0:
+                position = min(position, max(0, duration - 2))
+            action, data["seek_position"] = "media_seek", position
+        elif action not in MEDIA_ACTIONS:
+            return False
+        try:
+            await self.hass.services.async_call("media_player", action, data, blocking=True)
+        except HomeAssistantError as err:
+            _LOGGER.warning("Media player %s refused %s: %s", player, action, err)
+            result["why"] = "Speler weigert dit" if state.state in ("playing", "buffering", "paused") else "Start eerst muziek"
             return False
         return True
 
